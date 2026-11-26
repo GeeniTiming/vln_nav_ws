@@ -1,0 +1,4 @@
+[submodule "worlds/aws-robomaker-small-house-world"]
+	path = worlds/aws-robomaker-small-house-world
+	url = https://github.com/aws-robotics/aws-robomaker-small-house-world.git
+	branch = ros2

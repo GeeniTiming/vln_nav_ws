@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# ROS 2 build artifacts
+build/
+install/
+log/
+
+# Model weights & large binaries (运行时自动下载，不进仓库)
+*.pt
+*.pth
+*.onnx
+*.engine
+*.trt
+*.gguf
+*.safetensors
+*.bin
+*.bag
+*.db3
+*.mcap
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store

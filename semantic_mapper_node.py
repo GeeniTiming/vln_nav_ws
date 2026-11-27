@@ -21,23 +21,23 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 class SemanticMapperNode(Node):
     def __init__(self):
-        super().__init__('semantic_mapper')
+        super().__init__("semantic_mapper")
 
         # 可通过 ROS 参数灵活调整
-        self.declare_parameter('detect_url', 'http://127.0.0.1:8001/detect')
+        self.declare_parameter("detect_url", "http://127.0.0.1:8001/detect")
         self.declare_parameter(
-            'classes',
-            'sofa,couch,bed,dining table,table,chair,refrigerator,tv,bookshelf,cabinet,desk,door',
+            "classes",
+            "sofa,couch,bed,dining table,table,chair,refrigerator,tv,bookshelf,cabinet,desk,door",
         )
-        self.declare_parameter('conf', 0.42)
-        self.declare_parameter('process_interval', 0.5)  # 2Hz 关键帧节流
-        self.declare_parameter('merge_distance', 0.8)    # 同类物体 0.8m 内融合
+        self.declare_parameter("conf", 0.48)
+        self.declare_parameter("process_interval", 0.5)  # 2Hz 关键帧节流
+        self.declare_parameter("merge_distance", 1.2)  # 同类物体 0.8m 内融合
 
-        self.detect_url = self.get_parameter('detect_url').value
-        self.classes_str = self.get_parameter('classes').value
-        self.conf = float(self.get_parameter('conf').value)
-        self.process_interval = float(self.get_parameter('process_interval').value)
-        self.merge_distance = float(self.get_parameter('merge_distance').value)
+        self.detect_url = self.get_parameter("detect_url").value
+        self.classes_str = self.get_parameter("classes").value
+        self.conf = float(self.get_parameter("conf").value)
+        self.process_interval = float(self.get_parameter("process_interval").value)
+        self.merge_distance = float(self.get_parameter("merge_distance").value)
 
         self.bridge = CvBridge()
         self.tf_buffer = Buffer()
@@ -52,21 +52,31 @@ class SemanticMapperNode(Node):
         self.next_id = 0
 
         # 订阅相机内参 + 同步订阅 RGB 与 Depth
-        self.create_subscription(CameraInfo, '/camera/camera_info', self.info_cb, 10)
-        self.rgb_sub = message_filters.Subscriber(self, Image, '/camera/image_raw')
-        self.depth_sub = message_filters.Subscriber(self, Image, '/camera/depth/image_raw')
+        self.create_subscription(CameraInfo, "/camera/camera_info", self.info_cb, 10)
+        self.rgb_sub = message_filters.Subscriber(self, Image, "/camera/image_raw")
+        self.depth_sub = message_filters.Subscriber(
+            self, Image, "/camera/depth/image_raw"
+        )
         self.sync = message_filters.ApproximateTimeSynchronizer(
             [self.rgb_sub, self.depth_sub], queue_size=10, slop=0.1
         )
         self.sync.registerCallback(self.rgbd_cb)
 
         # 发布给 RViz2 和下游 VLN Planner
-        self.marker_pub = self.create_publisher(MarkerArray, '/semantic_map/markers', 10)
-        self.graph_pub = self.create_publisher(String, '/semantic_map/scene_graph', 10)
+        self.marker_pub = self.create_publisher(
+            MarkerArray, "/semantic_map/markers", 10
+        )
+        self.graph_pub = self.create_publisher(String, "/semantic_map/scene_graph", 10)
+
+        # 新增：支持上层动态切换开放词汇词表 & 一键清空场景图
+        self.create_subscription(
+            String, "/semantic_map/set_classes", self.set_classes_cb, 10
+        )
+        self.create_subscription(String, "/semantic_map/reset", self.reset_cb, 10)
 
         self.get_logger().info(
-            f'SemanticMapper started. Calling {self.detect_url} at '
-            f'{1.0 / self.process_interval:.1f} Hz.'
+            f"SemanticMapper started. Calling {self.detect_url} at "
+            f"{1.0 / self.process_interval:.1f} Hz."
         )
 
     def info_cb(self, msg: CameraInfo):
@@ -76,9 +86,28 @@ class SemanticMapperNode(Node):
             self.cx = msg.k[2]
             self.cy = msg.k[5]
             self.get_logger().info(
-                f'Got CameraInfo: fx={self.fx:.1f}, fy={self.fy:.1f}, '
-                f'cx={self.cx:.1f}, cy={self.cy:.1f}'
+                f"Got CameraInfo: fx={self.fx:.1f}, fy={self.fy:.1f}, "
+                f"cx={self.cx:.1f}, cy={self.cy:.1f}"
             )
+
+    def set_classes_cb(self, msg: String):
+        new_cls = msg.data.strip()
+        if new_cls and new_cls != self.classes_str:
+            self.classes_str = new_cls
+            self.get_logger().info(f'Updated open-vocabulary classes -> [{self.classes_str}]')
+
+    def reset_cb(self, _msg: String):
+        self.objects = []
+        self.next_id = 0
+        ma = MarkerArray()
+        clear_m = Marker()
+        clear_m.action = Marker.DELETEALL
+        ma.markers.append(clear_m)
+        self.marker_pub.publish(ma)
+        empty_msg = String()
+        empty_msg.data = json.dumps({'objects': []})
+        self.graph_pub.publish(empty_msg)
+        self.get_logger().info('Semantic map RESET!')
 
     def rgbd_cb(self, rgb_msg: Image, depth_msg: Image):
         if self.fx is None or self.busy:
@@ -92,26 +121,26 @@ class SemanticMapperNode(Node):
         cam_frame = rgb_msg.header.frame_id
         try:
             transform = self.tf_buffer.lookup_transform(
-                'map', cam_frame, rgb_msg.header.stamp, timeout=Duration(seconds=0.15)
+                "map", cam_frame, rgb_msg.header.stamp, timeout=Duration(seconds=0.15)
             )
         except Exception:
             try:
                 transform = self.tf_buffer.lookup_transform(
-                    'map', cam_frame, rclpy.time.Time(), timeout=Duration(seconds=0.15)
+                    "map", cam_frame, rclpy.time.Time(), timeout=Duration(seconds=0.15)
                 )
             except Exception as e:
-                self.get_logger().warn(f'TF lookup map<-{cam_frame} failed: {e}')
+                self.get_logger().warn(f"TF lookup map<-{cam_frame} failed: {e}")
                 return
 
         self.busy = True
         self.last_process_wall_time = now
         try:
-            bgr = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding='bgr8')
-            depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='passthrough')
+            bgr = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding="bgr8")
+            depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding="passthrough")
             if depth.dtype == np.uint16:
                 depth = depth.astype(np.float32) / 1000.0  # 兼容真机 16UC1 毫米深度
 
-            ok, jpg = cv2.imencode('.jpg', bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            ok, jpg = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
             if not ok:
                 return
 
@@ -119,21 +148,21 @@ class SemanticMapperNode(Node):
             t0 = time.time()
             resp = requests.post(
                 self.detect_url,
-                files={'image': ('frame.jpg', jpg.tobytes(), 'image/jpeg')},
-                data={'classes': self.classes_str, 'conf': str(self.conf)},
+                files={"image": ("frame.jpg", jpg.tobytes(), "image/jpeg")},
+                data={"classes": self.classes_str, "conf": str(self.conf)},
                 timeout=2.0,
             )
             resp.raise_for_status()
-            detections = resp.json().get('detections', [])
+            detections = resp.json().get("detections", [])
             latency_ms = (time.time() - t0) * 1000.0
 
             # 3. 2D 框中心区域中值深度 -> 相机 3D -> map 世界坐标 -> 融合进场景图
             h, w = depth.shape[:2]
             updated = False
             for det in detections:
-                x1, y1, x2, y2 = det['bbox']
-                label = det['label']
-                score = float(det['score'])
+                x1, y1, x2, y2 = det["bbox"]
+                label = det["label"]
+                score = float(det["score"])
 
                 # 取检测框内缩 25% 的中心区域，过滤边缘背景深度
                 bw, bh = x2 - x1, y2 - y1
@@ -171,48 +200,52 @@ class SemanticMapperNode(Node):
                 self.publish_outputs()
             if detections:
                 self.get_logger().info(
-                    f'Detected {len(detections)} objs in {latency_ms:.1f}ms | '
-                    f'Total 3D map objs: {len(self.objects)}'
+                    f"Detected {len(detections)} objs in {latency_ms:.1f}ms | "
+                    f"Total 3D map objs: {len(self.objects)}"
                 )
         except Exception as e:
-            self.get_logger().warn(f'Detection/projection error: {e}')
+            self.get_logger().warn(f"Detection/projection error: {e}")
         finally:
             self.busy = False
 
-    def update_scene_graph(self, label: str, x: float, y: float, z: float, score: float):
+    def update_scene_graph(
+        self, label: str, x: float, y: float, z: float, score: float
+    ):
         best_obj = None
         best_dist = self.merge_distance
         for obj in self.objects:
-            if obj['label'] != label:
+            if obj["label"] != label:
                 continue
-            dist = math.hypot(obj['x'] - x, obj['y'] - y)
+            dist = math.hypot(obj["x"] - x, obj["y"] - y)
             if dist < best_dist:
                 best_dist = dist
                 best_obj = obj
 
         if best_obj is not None:
-            n = best_obj['count']
-            best_obj['x'] = (best_obj['x'] * n + x) / (n + 1)
-            best_obj['y'] = (best_obj['y'] * n + y) / (n + 1)
-            best_obj['z'] = (best_obj['z'] * n + z) / (n + 1)
-            best_obj['count'] = n + 1
-            best_obj['score'] = max(best_obj['score'], score)
+            n = best_obj["count"]
+            best_obj["x"] = (best_obj["x"] * n + x) / (n + 1)
+            best_obj["y"] = (best_obj["y"] * n + y) / (n + 1)
+            best_obj["z"] = (best_obj["z"] * n + z) / (n + 1)
+            best_obj["count"] = n + 1
+            best_obj["score"] = max(best_obj["score"], score)
         else:
-            self.objects.append({
-                'id': self.next_id,
-                'label': label,
-                'x': round(x, 3),
-                'y': round(y, 3),
-                'z': round(z, 3),
-                'count': 1,
-                'score': round(score, 3),
-            })
+            self.objects.append(
+                {
+                    "id": self.next_id,
+                    "label": label,
+                    "x": round(x, 3),
+                    "y": round(y, 3),
+                    "z": round(z, 3),
+                    "count": 1,
+                    "score": round(score, 3),
+                }
+            )
             self.next_id += 1
 
     def publish_outputs(self):
         # 1. 发布 JSON 场景图给上层 VLN Planner
         graph_msg = String()
-        graph_msg.data = json.dumps({'objects': self.objects}, ensure_ascii=False)
+        graph_msg.data = json.dumps({"objects": self.objects}, ensure_ascii=False)
         self.graph_pub.publish(graph_msg)
 
         # 2. 发布 RViz2 3D MarkerArray
@@ -221,15 +254,15 @@ class SemanticMapperNode(Node):
         for obj in self.objects:
             # 3D 立方体
             cube = Marker()
-            cube.header.frame_id = 'map'
+            cube.header.frame_id = "map"
             cube.header.stamp = stamp
-            cube.ns = 'semantic_boxes'
-            cube.id = obj['id']
+            cube.ns = "semantic_boxes"
+            cube.id = obj["id"]
             cube.type = Marker.CUBE
             cube.action = Marker.ADD
-            cube.pose.position.x = float(obj['x'])
-            cube.pose.position.y = float(obj['y'])
-            cube.pose.position.z = max(0.25, float(obj['z']))
+            cube.pose.position.x = float(obj["x"])
+            cube.pose.position.y = float(obj["y"])
+            cube.pose.position.z = max(0.25, float(obj["z"]))
             cube.pose.orientation.w = 1.0
             cube.scale.x = cube.scale.y = cube.scale.z = 0.45
             cube.color.r = 0.1
@@ -240,15 +273,15 @@ class SemanticMapperNode(Node):
 
             # 悬浮文字标签
             text = Marker()
-            text.header.frame_id = 'map'
+            text.header.frame_id = "map"
             text.header.stamp = stamp
-            text.ns = 'semantic_labels'
-            text.id = obj['id'] + 10000
+            text.ns = "semantic_labels"
+            text.id = obj["id"] + 10000
             text.type = Marker.TEXT_VIEW_FACING
             text.action = Marker.ADD
-            text.pose.position.x = float(obj['x'])
-            text.pose.position.y = float(obj['y'])
-            text.pose.position.z = max(0.25, float(obj['z'])) + 0.45
+            text.pose.position.x = float(obj["x"])
+            text.pose.position.y = float(obj["y"])
+            text.pose.position.z = max(0.25, float(obj["z"])) + 0.45
             text.scale.z = 0.28
             text.color.r = text.color.g = text.color.b = text.color.a = 1.0
             text.text = f"{obj['label']}_{obj['id']} (n={obj['count']})"
@@ -269,5 +302,5 @@ def main():
         rclpy.shutdown()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

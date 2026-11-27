@@ -18,11 +18,49 @@ from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker
-from rclpy.qos import DurabilityPolicy, QoSProfile
+
+# vLLM 严格 JSON Schema 定义（P0-1：XGrammar 强制解码，100% 杜绝字段缺失或格式错误）
+TASK_PARSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "target_labels": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "context_labels": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "min_context_count": {"type": "integer"},
+    },
+    "required": ["target_labels", "context_labels", "min_context_count"],
+    "additionalProperties": False,
+}
+
+FRONTIER_CHOICE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "thought": {"type": "string"},
+        "frontier_id": {"type": "integer"},
+    },
+    "required": ["thought", "frontier_id"],
+    "additionalProperties": False,
+}
+
+VERIFY_JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "reason": {"type": "string"},
+        "match": {"type": "boolean"},
+    },
+    "required": ["reason", "match"],
+    "additionalProperties": False,
+}
 
 
 class VLNPlannerNode(Node):
@@ -31,8 +69,8 @@ class VLNPlannerNode(Node):
 
         self.declare_parameter("vlm_url", "http://127.0.0.1:8080/v1/chat/completions")
         self.declare_parameter("vlm_model", "Qwen/Qwen2.5-VL-3B-Instruct-AWQ")
-        self.declare_parameter("min_obs_count", 1)
-        self.declare_parameter("max_steps", 15)
+        self.declare_parameter("min_obs_count", 2)
+        self.declare_parameter("max_steps", 20)
 
         self.vlm_url = self.get_parameter("vlm_url").value
         self.vlm_model = self.get_parameter("vlm_model").value
@@ -57,9 +95,12 @@ class VLNPlannerNode(Node):
         self.create_subscription(String, "/vln/instruction", self.instruction_cb, 10)
 
         self.goal_marker_pub = self.create_publisher(Marker, "/vln/goal_marker", 10)
+        self.set_classes_pub = self.create_publisher(
+            String, "/semantic_map/set_classes", 10
+        )
+
         self.get_logger().info(
-            f"VLNPlanner ready (model={self.vlm_model}). "
-            "Send instruction to /vln/instruction to start!"
+            f"VLNPlanner P0 (Neuro-Symbolic + Strict Schema) ready (model={self.vlm_model})."
         )
 
     def graph_cb(self, msg: String):
@@ -96,6 +137,156 @@ class VLNPlannerNode(Node):
             target=self.run_vln_loop, args=(instruction,), daemon=True
         ).start()
 
+    # -------------------- 通用 vLLM 严格 Schema 调用封装 --------------------
+    def call_vlm_schema(
+        self, messages, schema_name: str, schema: dict, max_tokens: int = 160
+    ):
+        t0 = time.time()
+        resp = requests.post(
+            self.vlm_url,
+            json={
+                "model": self.vlm_model,
+                "messages": messages,
+                "temperature": 0.0,
+                "max_tokens": max_tokens,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": schema_name,
+                        "strict": True,
+                        "schema": schema,
+                    },
+                },
+            },
+            timeout=30.0,
+        )
+        if not resp.ok:
+            self.get_logger().error(f"vLLM HTTP {resp.status_code}: {resp.text}")
+            resp.raise_for_status()
+        raw = resp.json()["choices"][0]["message"]["content"].strip()
+        latency_ms = (time.time() - t0) * 1000.0
+        return json.loads(raw), latency_ms
+
+    # -------------------- P0-2 Step A：指令语义解析 + 动态下发开放词汇 --------------------
+    def parse_instruction(self, instruction: str):
+        prompt = (
+            "Extract simple English furniture/object nouns for YOLO-World detection.\n"
+            f'Instruction: "{instruction}"\n\n'
+            "STRICT Rules:\n"
+            "1. target_labels: 1 to 2 simple physical object nouns WITHOUT colors and WITHOUT room names "
+            '(e.g. for "去客厅白色沙发旁边" -> ["sofa", "couch"]; '
+            'for "带四把椅子的长方形餐桌" -> ["dining table", "table"]; '
+            'for "去厨房冰箱旁边" -> ["refrigerator"]). '
+            'NEVER put "living room", "bedroom", "kitchen", or color words like "white" into target_labels!\n'
+            "2. context_labels: 0 to 2 simple nouns of surrounding objects WITHOUT colors "
+            '(e.g. ["chair"] for dining table, ["coffee table", "tv"] for sofa, [] if none).\n'
+            '3. min_context_count: integer count explicitly requested (e.g. 4 for "4 chairs", 0 if no count mentioned).\n'
+        )
+        spec, ms = self.call_vlm_schema(
+            [{"role": "user", "content": prompt}],
+            "task_parse",
+            TASK_PARSE_SCHEMA,
+            max_tokens=160,
+        )
+        room_words = {
+            "living room",
+            "bedroom",
+            "kitchen",
+            "bathroom",
+            "balcony",
+            "room",
+            "hallway",
+        }
+        color_words = (
+            "white ",
+            "black ",
+            "blue ",
+            "red ",
+            "gray ",
+            "grey ",
+            "brown ",
+            "orange ",
+            "green ",
+            "wooden ",
+        )
+
+        def clean_labels(raw_list):
+            out = []
+            for s in raw_list:
+                s = s.strip().lower()
+                for cw in color_words:
+                    if s.startswith(cw):
+                        s = s[len(cw) :].strip()
+                if s and s not in room_words and s not in out:
+                    out.append(s)
+            return out
+
+        target_labels = clean_labels(spec.get("target_labels", []))
+        context_labels = clean_labels(spec.get("context_labels", []))
+        if not target_labels and context_labels:
+            target_labels = [context_labels.pop(0)]
+        min_ctx = max(0, int(spec.get("min_context_count", 0)))
+
+        landmarks = ["sofa", "bed", "refrigerator", "dining table", "door"]
+        vocab = []
+        for lbl in target_labels + context_labels + landmarks:
+            if lbl not in vocab:
+                vocab.append(lbl)
+
+        cls_msg = String()
+        cls_msg.data = ",".join(vocab)
+        self.set_classes_pub.publish(cls_msg)
+
+        parsed = {
+            "target_labels": target_labels,
+            "context_labels": context_labels,
+            "min_context_count": min_ctx,
+        }
+        self.get_logger().info(
+            f"Task Parsed ({ms:.0f}ms): {parsed} | Vocab={cls_msg.data}"
+        )
+        return parsed
+
+    # -------------------- P0-2 Step B：神经符号确定性候选打分 --------------------
+    @staticmethod
+    def _label_matches(obj_label: str, label_list):
+        ol = obj_label.lower().strip()
+        for t in label_list:
+            if ol == t or t in ol or ol in t:
+                return True
+        return False
+
+    def rank_candidates(self, objects, rx, ry, task_spec, has_frontiers: bool):
+        target_labels = task_spec["target_labels"]
+        context_labels = task_spec["context_labels"]
+        min_ctx = task_spec["min_context_count"]
+
+        scored = []
+        for o in objects:
+            if not self._label_matches(o["label"], target_labels):
+                continue
+            # 统计 2.2m 内的上下文邻居数（例如餐桌周围围着几把椅子）
+            ctx_hits = 0
+            for other in objects:
+                if other["id"] == o["id"]:
+                    continue
+                if self._label_matches(other["label"], context_labels):
+                    if math.hypot(other["x"] - o["x"], other["y"] - o["y"]) <= 2.2:
+                        ctx_hits += 1
+
+            # 如果指令明确要求多个周围物体（如 4 把椅子），但当前候选周围 0 个椅子且还有未知区域，先跳过继续探索
+            if min_ctx >= 2 and ctx_hits == 0 and has_frontiers:
+                continue
+
+            dist = math.hypot(o["x"] - rx, o["y"] - ry)
+            obs_bonus = min(o.get("count", 1), 10) * 0.1
+            score = 1.0 + 1.5 * ctx_hits + obs_bonus - 0.05 * dist
+            scored.append((score, ctx_hits, dist, o))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return scored
+
+    # -------------------- 定位、安全停靠点与连通域前沿提取 --------------------
     def get_robot_pose(self):
         try:
             tf = self.tf_buffer.lookup_transform(
@@ -116,9 +307,7 @@ class VLNPlannerNode(Node):
         res = map_msg.info.resolution
         ox = map_msg.info.origin.position.x
         oy = map_msg.info.origin.position.y
-        gx = int((x - ox) / res)
-        gy = int((y - oy) / res)
-        return gx, gy
+        return int((x - ox) / res), int((y - oy) / res)
 
     def grid_to_world(self, gx, gy, map_msg):
         res = map_msg.info.resolution
@@ -139,20 +328,14 @@ class VLNPlannerNode(Node):
             gy - margin_cells : gy + margin_cells + 1,
             gx - margin_cells : gx + margin_cells + 1,
         ]
-        # 只禁止障碍物(>=50)，允许周围挨着未知区(-1)
         return grid[gy, gx] == 0 and np.all(patch < 50)
 
     def find_safe_standoff_pose(self, tx, ty, rx, ry, map_msg):
-        """围绕目标寻找离机器人最近且无碰撞的停靠点，并朝向目标"""
         if map_msg is None:
-            yaw = math.atan2(ty - ry, tx - rx)
-            return tx, ty, yaw
-
-        w = map_msg.info.width
-        h = map_msg.info.height
+            return tx, ty, math.atan2(ty - ry, tx - rx)
+        w, h = map_msg.info.width, map_msg.info.height
         grid = np.array(map_msg.data, dtype=np.int8).reshape((h, w))
 
-        # 1. 优先在目标周围环形采样安全自由点
         best = None
         best_dist = float("inf")
         for radius in (1.55, 1.80, 2.05, 1.25):
@@ -165,34 +348,57 @@ class VLNPlannerNode(Node):
                     d = math.hypot(cx - rx, cy - ry)
                     if d < best_dist:
                         best_dist = d
-                        yaw = math.atan2(ty - cy, tx - cx)
-                        best = (cx, cy, yaw)
+                        best = (cx, cy, math.atan2(ty - cy, tx - cx))
             if best is not None:
                 return best
 
-        # 2. 兜底：若目标落在激光还没扫透的未知区，沿“目标->机器人”连线往回找最近安全点
         for alpha in np.linspace(0.2, 0.85, 20):
             cx = tx + alpha * (rx - tx)
             cy = ty + alpha * (ry - ty)
             gx, gy = self.world_to_grid(cx, cy, map_msg)
             if self.is_cell_safe(grid, gx, gy, margin_cells=3):
-                yaw = math.atan2(ty - cy, tx - cx)
-                return cx, cy, yaw
+                return cx, cy, math.atan2(ty - cy, tx - cx)
         return None
 
-    def extract_frontiers(self, map_msg, rx, ry, visited_frontiers, max_frontiers=5):
-        """基于连通域聚类的前沿点提取：过滤墙角/椅腿碎阴影，优先探索最宽阔的未知房间/门洞"""
+    @staticmethod
+    def relative_direction(rx, ry, ryaw, tx, ty) -> str:
+        ang = math.atan2(ty - ry, tx - rx)
+        diff = (ang - ryaw + math.pi) % (2.0 * math.pi) - math.pi
+        deg = math.degrees(diff)
+        if abs(deg) <= 30:
+            return "ahead"
+        if 30 < deg <= 75:
+            return "front-left"
+        if -75 <= deg < -30:
+            return "front-right"
+        if 75 < deg <= 135:
+            return "left"
+        if -135 <= deg < -75:
+            return "right"
+        return "behind"
+
+    def extract_frontiers(
+        self, map_msg, rx, ry, ryaw, all_objs, visited_frontiers, max_frontiers=5
+    ):
         if map_msg is None:
             return []
-        w = map_msg.info.width
-        h = map_msg.info.height
+        w, h = map_msg.info.width, map_msg.info.height
         grid = np.array(map_msg.data, dtype=np.int8).reshape((h, w))
 
         free = grid == 0
         unknown = grid == -1
         occ = (grid >= 50).astype(np.uint8)
-        # 膨胀障碍物 4 格 (~20cm)，直接剔除贴墙/贴椅腿的危险前沿像素
-        occ_dilated = cv2.dilate(occ, np.ones((15, 15), np.uint8))
+        # 11x11 (离墙 25cm)：既大于小车半径(22cm)不碰墙，又绝不会把 0.9m 门洞抹掉！
+        occ_dilated = cv2.dilate(occ, np.ones((11, 11), np.uint8))
+
+        # 关键新增：从机器人当前格做自由空间连通域检查，彻底过滤掉红箭头那种“断连不可达”的激光细缝！
+        navigable = (free & (occ_dilated == 0)).astype(np.uint8)
+        _, nav_labels = cv2.connectedComponents(navigable, connectivity=4)
+        rgx, rgy = self.world_to_grid(rx, ry, map_msg)
+        if 0 <= rgx < w and 0 <= rgy < h and nav_labels[rgy, rgx] > 0:
+            reachable_mask = nav_labels == nav_labels[rgy, rgx]
+        else:
+            reachable_mask = free & (occ_dilated == 0)
 
         adj_unknown = (
             np.roll(unknown, 1, axis=0)
@@ -200,104 +406,82 @@ class VLNPlannerNode(Node):
             | np.roll(unknown, 1, axis=1)
             | np.roll(unknown, -1, axis=1)
         )
-        frontier_mask = (free & adj_unknown & (occ_dilated == 0)).astype(np.uint8)
-
-        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        frontier_mask = (reachable_mask & adj_unknown).astype(np.uint8)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
             frontier_mask, connectivity=8
         )
 
         clusters = []
         for i in range(1, num_labels):
             area = int(stats[i, cv2.CC_STAT_AREA])
-            if area < 8:  # 过滤掉 <40cm 的椅腿/门缝激光碎阴影
+            if area < 5:  # 保留 0.85m 窄门洞中间剩下的 5~8 个有效中心像素
                 continue
             ys, xs = np.where(labels == i)
-            cx, cy = centroids[i]
-            # 取连通域内离质心最近的真实自由点，保证目标点一定可通行
-            best_idx = int(np.argmin((xs - cx) ** 2 + (ys - cy) ** 2))
-            gx, gy = int(xs[best_idx]), int(ys[best_idx])
-            wx, wy = self.grid_to_world(gx, gy, map_msg)
+            step = max(1, len(xs) // 40)
+            sub_pts = []
+            for gx, gy in zip(xs[::step], ys[::step]):
+                wx, wy = self.grid_to_world(int(gx), int(gy), map_msg)
+                if all(math.hypot(wx - px, wy - py) >= 1.8 for px, py in sub_pts):
+                    sub_pts.append((wx, wy))
 
-            d_robot = math.hypot(wx - rx, wy - ry)
-            if d_robot < 0.9:
-                continue
-            if any(math.hypot(wx - vx, wy - vy) < 1.5 for vx, vy in visited_frontiers):
-                continue
-            clusters.append((area, d_robot, wx, wy))
+            for wx, wy in sub_pts:
+                d_robot = math.hypot(wx - rx, wy - ry)
+                if d_robot < 0.5:
+                    continue
+                if any(
+                    math.hypot(wx - vx, wy - vy) < 1.3 for vx, vy in visited_frontiers
+                ):
+                    continue
+                clusters.append((area, d_robot, wx, wy))
 
-        # 核心改动：按未知开口大小降序排序！大房间/走廊永远排在 F0，不再回头钻墙角
-        clusters.sort(key=lambda t: t[0], reverse=True)
+        clusters.sort(key=lambda t: (t[0], -t[1]), reverse=True)
 
         selected = []
         for area, d_robot, wx, wy in clusters:
-            if all(math.hypot(wx - sx, wy - sy) > 1.5 for _, _, sx, sy in selected):
+            if all(math.hypot(wx - sx, wy - sy) > 1.4 for _, _, sx, sy in selected):
                 selected.append((area, d_robot, wx, wy))
                 if len(selected) >= max_frontiers:
                     break
 
-        return [
-            {
-                "frontier_id": i,
+        enriched = []
+        for idx, (area, d_robot, wx, wy) in enumerate(selected):
+            near_lbls = sorted(
+                {
+                    o["label"]
+                    for o in all_objs
+                    if math.hypot(o["x"] - wx, o["y"] - wy) <= 3.0
+                }
+            )[:4]
+            item = {
+                "frontier_id": idx,
                 "x": round(wx, 2),
                 "y": round(wy, 2),
-                "open_size": area,
+                "dir": self.relative_direction(rx, ry, ryaw, wx, wy),
                 "dist_m": round(d_robot, 2),
+                "open_size": area,
             }
-            for i, (area, d_robot, wx, wy) in enumerate(selected)
-        ]
+            if near_lbls:
+                item["near_landmarks"] = near_lbls
+            enriched.append(item)
+        return enriched
 
-    def query_vlm(self, instruction, rx, ry, objects, frontiers, bgr_img):
-        """带 3D 空间邻接关系（Relational Scene Graph）的 VLM 决策接口"""
+    # -------------------- 语义前沿选择（vLLM 严格 Schema） --------------------
+    def choose_frontier_vlm(self, instruction: str, frontiers, bgr_img):
+        if len(frontiers) == 1:
+            return frontiers[0]
+
         small = cv2.resize(bgr_img, (320, 240))
         ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         img_b64 = base64.b64encode(buf.tobytes()).decode("utf-8") if ok else None
 
-        # 1. 按离当前机器人的距离由近到远排序，取前 16 个（避免新扫到的厨房物体被卧室高计数物体挤掉）
-        priority_labels = {'dining table', 'table', 'sofa', 'bed', 'refrigerator'}
-        sorted_objs = sorted(
-            objects,
-            key=lambda o: (0 if o['label'] in priority_labels else 1, math.hypot(o['x'] - rx, o['y'] - ry)),
-        )[:20]
-
-        # 2. 为每个物体计算 1.8m 内的空间邻接关系（例如 near: "chair:4, refrigerator:1"）
-        compact_objs = []
-        for o in sorted_objs:
-            near_counts = {}
-            for other in objects:
-                if other["id"] == o["id"]:
-                    continue
-                if math.hypot(other["x"] - o["x"], other["y"] - o["y"]) <= 1.8:
-                    lbl = other["label"]
-                    near_counts[lbl] = near_counts.get(lbl, 0) + 1
-            near_str = ", ".join(f"{k}:{v}" for k, v in near_counts.items())
-            item = {
-                "id": o["id"],
-                "label": o["label"],
-                "x": round(o["x"], 1),
-                "y": round(o["y"], 1),
-            }
-            if near_str:
-                item["near"] = near_str
-            compact_objs.append(item)
-
         prompt = (
-            "You are a mobile robot Vision-Language Navigation planner.\n"
-            f"User instruction: {instruction}\n"
-            f"Current robot position: x={rx:.2f}, y={ry:.2f}\n"
-            f"Nearby 3D Scene Graph Objects (with nearby neighbors within 1.8m): "
-            f"{json.dumps(compact_objs, ensure_ascii=False)}\n"
-            f"Unexplored Frontiers (sorted by opening size): "
-            f"{json.dumps(frontiers, ensure_ascii=False)}\n\n"
-            "Rules:\n"
-            "1. If a plausible target object exists in Nearby 3D Scene Graph Objects "
-            "(use 'near' neighbors to pick the right instance, e.g. a table/dining table/desk near multiple chairs), "
-            "choose action='goto_object' and set 'object_id'.\n"
-            "2. Otherwise, choose action='explore_frontier' and pick the best 'frontier_id' to explore.\n"
-            "3. Respond ONLY with a valid JSON object:\n"
-            '{"thought": "brief reason", "action": "goto_object or explore_frontier", '
-            '"object_id": null_or_int, "frontier_id": null_or_int}'
+            "You are selecting the best unexplored frontier for a home robot to find a target.\n"
+            f'User instruction: "{instruction}"\n'
+            f"Candidate Frontiers (sorted by open_size): {json.dumps(frontiers, ensure_ascii=False)}\n\n"
+            "Pick the frontier_id most likely to lead to the target room/object "
+            "(prefer larger open_size and relevant near_landmarks like refrigerator/kitchen for a dining table, "
+            "avoid going back to a bed/bedroom when looking for kitchen/living room furniture)."
         )
-
         content = [{"type": "text", "text": prompt}]
         if img_b64:
             content.append(
@@ -307,344 +491,25 @@ class VLNPlannerNode(Node):
                 }
             )
 
-        t0 = time.time()
-        resp = requests.post(
-            self.vlm_url,
-            json={
-                "model": self.vlm_model,
-                "messages": [{"role": "user", "content": content}],
-                "temperature": 0.1,
-                "max_tokens": 128,
-                "response_format": {"type": "json_object"},
-            },
-            timeout=30.0,
+        res, ms = self.call_vlm_schema(
+            [{"role": "user", "content": content}],
+            "frontier_choice",
+            FRONTIER_CHOICE_SCHEMA,
+            max_tokens=200,
         )
-        if not resp.ok:
-            self.get_logger().error(f"vLLM HTTP {resp.status_code}: {resp.text}")
-            resp.raise_for_status()
+        fid = res.get("frontier_id", 0)
+        self.get_logger().info(f"Frontier VLM ({ms:.0f}ms): {res}")
+        return next((f for f in frontiers if f["frontier_id"] == fid), frontiers[0])
 
-        raw = resp.json()["choices"][0]["message"]["content"].strip()
-        latency_ms = (time.time() - t0) * 1000.0
-        self.get_logger().info(f"VLM ({latency_ms:.0f}ms) raw response: {raw}")
-
-        if raw.startswith("```"):
-            raw = raw.strip("`")
-            if raw.startswith("json"):
-                raw = raw[4:].strip()
-        return json.loads(raw)
-
-    def publish_goal_marker(self, x, y, yaw, is_object=True):
-        m = Marker()
-        m.header.frame_id = "map"
-        m.header.stamp = self.get_clock().now().to_msg()
-        m.ns = "vln_goal"
-        m.id = 0
-        m.type = Marker.ARROW
-        m.action = Marker.ADD
-        m.pose.position.x = float(x)
-        m.pose.position.y = float(y)
-        m.pose.position.z = 0.2
-        m.pose.orientation.z = math.sin(yaw / 2.0)
-        m.pose.orientation.w = math.cos(yaw / 2.0)
-        m.scale.x = 0.7
-        m.scale.y = 0.15
-        m.scale.z = 0.15
-        m.color.r = 1.0
-        m.color.g = 0.2 if is_object else 0.8
-        m.color.b = 0.1
-        m.color.a = 0.95
-        self.goal_marker_pub.publish(m)
-
-    def navigate_to_pose(
-        self, x, y, yaw, timeout_sec=60.0, early_stop_instruction=None
-    ):
-        if not self.nav_client.wait_for_server(timeout_sec=5.0):
-            self.get_logger().error(
-                "Nav2 action server /navigate_to_pose not available!"
-            )
-            return "failed"
-
-        goal = NavigateToPose.Goal()
-        goal.pose = PoseStamped()
-        goal.pose.header.frame_id = "map"
-        goal.pose.header.stamp = self.get_clock().now().to_msg()
-        goal.pose.pose.position.x = float(x)
-        goal.pose.pose.position.y = float(y)
-        goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
-        goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
-
-        accepted_evt = threading.Event()
-        result_evt = threading.Event()
-        state = {"handle": None, "status": None}
-
-        def goal_resp_cb(fut):
-            state["handle"] = fut.result()
-            accepted_evt.set()
-
-        def result_cb(fut):
-            state["status"] = fut.result().status
-            result_evt.set()
-
-        self.nav_client.send_goal_async(goal).add_done_callback(goal_resp_cb)
-        if (
-            not accepted_evt.wait(timeout=10.0)
-            or not state["handle"]
-            or not state["handle"].accepted
-        ):
-            self.get_logger().warn("Nav2 rejected goal.")
-            return "failed"
-
-        state["handle"].get_result_async().add_done_callback(result_cb)
-
-        start_t = time.time()
-        last_check_t = start_t
-        hit_streak = 0
-        while not result_evt.is_set():
-            if time.time() - start_t > timeout_sec:
-                self.get_logger().warn("Nav2 goal timed out, canceling...")
-                state["handle"].cancel_goal_async()
-                return "failed"
-
-            # 异步双频视觉监控：行进中每 2.5 秒盲核验一次，看到目标立刻打断 Nav2 原地刹停！
-            if early_stop_instruction and (time.time() - last_check_t >= 2.0):
-                last_check_t = time.time()
-                with self.lock:
-                    live_img = (
-                        None if self.latest_bgr is None else self.latest_bgr.copy()
-                    )
-                if live_img is not None and self.verify_arrival(
-                    early_stop_instruction, live_img
-                ):
-                    hit_streak += 1
-                    self.get_logger().info(f"Visual lock hit {hit_streak}/2...")
-                    if hit_streak >= 2:
-                        self.get_logger().info(
-                            "Target visually confirmed (2 consecutive hits)! Canceling Nav2 to stop."
-                        )
-                        state["handle"].cancel_goal_async()
-                        return "early_stopped"
-                else:
-                    hit_streak = 0
-
-            result_evt.wait(timeout=0.2)
-
-        return (
-            "succeeded" if state["status"] == GoalStatus.STATUS_SUCCEEDED else "failed"
-        )
-
-    def run_vln_loop(self, instruction: str):
-        self.get_logger().info(f'=== Start VLN Task: "{instruction}" ===')
-        visited_frontiers = []
-        failed_obj_ids = set()
-        try:
-            for step in range(1, self.max_steps + 1):
-                pose = self.get_robot_pose()
-                if pose is None:
-                    break
-                rx, ry, _ = pose
-
-                with self.lock:
-                    stable_objs = [
-                        o
-                        for o in self.objects
-                        if o.get("count", 0) >= self.min_obs_count
-                        and o["id"] not in failed_obj_ids
-                    ]
-                    if not stable_objs:
-                        stable_objs = [
-                            o for o in self.objects if o["id"] not in failed_obj_ids
-                        ]
-                    map_msg = self.latest_map
-                    bgr_img = (
-                        None if self.latest_bgr is None else self.latest_bgr.copy()
-                    )
-
-                if bgr_img is None or map_msg is None:
-                    self.get_logger().warn("Waiting for camera image and /map...")
-                    time.sleep(1.0)
-                    continue
-
-                frontiers = self.extract_frontiers(map_msg, rx, ry, visited_frontiers)
-                self.get_logger().info(
-                    f"[Step {step}/{self.max_steps}] Robot=({rx:.2f},{ry:.2f}), "
-                    f"StableObjs={len(stable_objs)}, Frontiers={len(frontiers)}"
-                )
-
-                try:
-                    decision = self.query_vlm(
-                        instruction, rx, ry, stable_objs, frontiers, bgr_img
-                    )
-                except Exception as e:
-                    self.get_logger().error(f"VLM call failed: {e}")
-                    break
-
-                action = decision.get("action")
-                if action == "goto_object":
-                    obj_id = decision.get("object_id")
-                    target = next(
-                        (o for o in stable_objs if str(o["id"]) == str(obj_id)), None
-                    )
-                    if target is not None:
-                        tx, ty = target["x"], target["y"]
-                        safe_pose = self.find_safe_standoff_pose(
-                            tx, ty, rx, ry, map_msg
-                        )
-
-                        # 关键修复 1：如果目标在未知区导致停靠点找不到或离目标太远(>2.2m)，
-                        # 不要原地死循环，而是选“离目标最近的前沿点”开过去把地图扫开！
-                        if safe_pose is not None:
-                            gx, gy, gyaw = safe_pose
-                            standoff_err = math.hypot(gx - tx, gy - ty)
-                        else:
-                            standoff_err = float("inf")
-
-                        if safe_pose is not None and standoff_err <= 2.2:
-                            self.get_logger().info(
-                                f"Target REACHABLE: {target['label']}_{target['id']} at "
-                                f"({tx:.2f}, {ty:.2f}) -> Standoff ({gx:.2f}, {gy:.2f}, err={standoff_err:.2f}m)"
-                            )
-                            self.publish_goal_marker(gx, gy, gyaw, is_object=True)
-                            status = self.navigate_to_pose(
-                                gx,
-                                gy,
-                                gyaw,
-                                timeout_sec=60.0,
-                            )
-                            ok = status == "succeeded"
-                            if ok:
-                                # 关键修复 2：到达后核验真实距离，避免离得老远误判成功
-                                cur = self.get_robot_pose()
-                                final_dist = (
-                                    math.hypot(cur[0] - tx, cur[1] - ty)
-                                    if cur
-                                    else 99.0
-                                )
-                                if final_dist <= 2.2:
-                                    time.sleep(0.6)  # 停稳后等摄像头画面稳定
-                                    with self.lock:
-                                        verify_img = (
-                                            None
-                                            if self.latest_bgr is None
-                                            else self.latest_bgr.copy()
-                                        )
-                                        all_objs_snapshot = list(self.objects)
-
-                                    if (
-                                        verify_img is not None
-                                        and not self.verify_arrival(
-                                            instruction, verify_img
-                                        )
-                                    ):
-                                        self.get_logger().warn(
-                                            f'Visual verification FAILED at {target["label"]}_{target["id"]}! '
-                                            "Blacklisting nearby objects (1.5m) and continuing search..."
-                                        )
-                                        # 把当前错误位置 1.5m 内的桌椅一并拉黑，防止在阳台里反复横跳
-                                        for o in all_objs_snapshot:
-                                            if (
-                                                math.hypot(o["x"] - tx, o["y"] - ty)
-                                                < 1.5
-                                            ):
-                                                failed_obj_ids.add(o["id"])
-                                        continue
-
-                                    self.get_logger().info(
-                                        f"=== VLN Task SUCCEEDED & VERIFIED! Arrived at "
-                                        f'{target["label"]}_{target["id"]} (dist={final_dist:.2f}m) ==='
-                                    )
-                                    return
-                                self.get_logger().info(
-                                    f"Moved closer (dist={final_dist:.2f}m), continuing..."
-                                )
-                                continue
-                            else:
-                                self.get_logger().warn(
-                                    f'Nav2 failed to reach {target["label"]}_{target["id"]}, adding to skip list.'
-                                )
-                                failed_obj_ids.add(target["id"])
-                                continue
-                        else:
-                            # 目标在未知区：自动朝离目标最近的 Frontier 探索过去扫白地图！
-                            if frontiers:
-                                f_target = min(
-                                    frontiers,
-                                    key=lambda f: math.hypot(f["x"] - tx, f["y"] - ty),
-                                )
-                                fx, fy = f_target["x"], f_target["y"]
-                                visited_frontiers.append((fx, fy))
-                                fyaw = math.atan2(ty - fy, tx - fx)
-                                self.get_logger().info(
-                                    f'Target {target["label"]}_{target["id"]} is in unmapped area; '
-                                    f'exploring closest frontier F{f_target["frontier_id"]} '
-                                    f"({fx:.2f}, {fy:.2f}) toward target..."
-                                )
-                                self.publish_goal_marker(fx, fy, fyaw, is_object=False)
-                                if (
-                                    self.navigate_to_pose(
-                                        fx,
-                                        fy,
-                                        fyaw,
-                                        timeout_sec=60.0,
-                                        # early_stop_instruction=instruction,
-                                    )
-                                    == "early_stopped"
-                                ):
-                                    self.get_logger().info(
-                                        "Target spotted from afar! Aborting exploration and switching to final approach..."
-                                    )
-                                    continue
-                                time.sleep(1.0)
-                                continue
-                            else:
-                                failed_obj_ids.add(target["id"])
-                                continue
-
-                # 默认执行 VLM 选择的前沿点探索
-                if not frontiers:
-                    self.get_logger().warn("No unexplored frontiers left. Task ended.")
-                    return
-                fid = decision.get("frontier_id", 0)
-                f_target = next(
-                    (f for f in frontiers if str(f["frontier_id"]) == str(fid)),
-                    frontiers[0],
-                )
-                fx, fy = f_target["x"], f_target["y"]
-                visited_frontiers.append((fx, fy))
-                fyaw = math.atan2(fy - ry, fx - rx)
-                self.get_logger().info(
-                    f'Exploring frontier F{f_target["frontier_id"]} at ({fx:.2f}, {fy:.2f})...'
-                )
-                self.publish_goal_marker(fx, fy, fyaw, is_object=False)
-                if (
-                    self.navigate_to_pose(
-                        fx,
-                        fy,
-                        fyaw,
-                        timeout_sec=60.0,
-                        # early_stop_instruction=instruction,
-                    )
-                    == "early_stopped"
-                ):
-                    self.get_logger().info(
-                        "Target spotted from afar! Aborting exploration and switching to final approach..."
-                    )
-                    continue
-                time.sleep(1.0)
-
-            self.get_logger().warn("Reached max_steps without completing task.")
-        finally:
-            self.task_running = False
-
+    # -------------------- 两步盲核验（P0-1：严格 Schema 强制 reason + match） --------------------
     def verify_arrival(self, instruction: str, bgr_img) -> bool:
-        """两步盲核验：Step1 不剧透目标让 VLM 纯客观描述画面；Step2 纯文本严格比对，彻底消灭 3B 迎合幻觉"""
         small = cv2.resize(bgr_img, (480, 360))
         ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         if not ok:
-            self.get_logger().warn("Failed to encode image.")
             return False
         img_b64 = base64.b64encode(buf.tobytes()).decode("utf-8")
 
-        # Step 1：盲看图（绝不提用户指令，强迫模型老实说出眼前到底是什么）
+        # Step 1：盲看图（零剧透）
         t0 = time.time()
         cap_resp = requests.post(
             self.vlm_url,
@@ -684,54 +549,288 @@ class VLNPlannerNode(Node):
             return False
         blind_caption = cap_resp.json()["choices"][0]["message"]["content"].strip()
 
-        # Step 2：纯文本裁判（先输出简短 reason 再输出 match，利用 CoT 提升 3B 判断准确率）
+        # Step 2：严格 JSON Schema 裁判（100% 保证返回 reason + boolean match）
         judge_prompt = (
             f'User target: "{instruction}"\n'
             f'Observed caption: "{blind_caption}"\n\n'
             "Rules:\n"
-            "1. The main target object category requested by the user MUST be explicitly mentioned "
-            "in the Observed caption (for example, if the user asks for a table, the caption must explicitly mention a table; "
-            "a rug, stool, sofa, bed, or stove alone is NOT a match).\n"
-            "2. If the user specifies 4 chairs around a table, seeing 3 or 4 chairs (accounting for camera occlusion) "
-            "with a table/dining table counts as a match, whereas 1-2 chairs (like a small balcony table) does NOT match; "
+            "1. The main target furniture category requested by the user MUST be explicitly mentioned "
+            "in the Observed caption (e.g., if user asks for a table, caption must mention a table; "
+            "a bed, sofa, wardrobe, weight bench, or stove alone is NOT a match).\n"
+            "2. If user specifies 4 chairs around a table, seeing 3 or 4 chairs (due to occlusion) "
+            "around a table counts as a match, whereas 1-2 chairs (small balcony table) does NOT match; "
             'minor omitted adjectives like "rectangular" are OK.\n'
         )
-        judge_resp = requests.post(
-            self.vlm_url,
-            json={
-                "model": self.vlm_model,
-                "messages": [{"role": "user", "content": judge_prompt}],
-                "temperature": 0.0,
-                "max_tokens": 200,
-                "response_format": {"type": "json_object"},
-            },
-            timeout=30.0,
+        res, _ = self.call_vlm_schema(
+            [{"role": "user", "content": judge_prompt}],
+            "verify_judge",
+            VERIFY_JUDGE_SCHEMA,
+            max_tokens=120,
         )
-        if not judge_resp.ok:
-            self.get_logger().warn(
-                f"Judge HTTP {judge_resp.status_code}: {judge_resp.text}"
-            )
-            return False
-
-        raw = judge_resp.json()["choices"][0]["message"]["content"].strip()
-        if raw.startswith("```"):
-            raw = raw.strip("`")
-            if raw.startswith("json"):
-                raw = raw[4:].strip()
-        latency_ms = (time.time() - t0) * 1000.0
+        total_ms = (time.time() - t0) * 1000.0
         self.get_logger().info(
-            f'Blind Verify ({latency_ms:.0f}ms) | Caption="{blind_caption}" | Judge={raw}'
+            f'Blind Verify ({total_ms:.0f}ms) | Caption="{blind_caption}" | Judge={res}'
         )
+        return bool(res.get("match", False))
 
-        try:
-            res = json.loads(raw)
-        except Exception as e:
-            self.get_logger().warn(
-                f"Judge JSON parse failed ({e}), treating as no match."
+    # -------------------- Nav2 执行与 RViz Marker --------------------
+    def publish_goal_marker(self, x, y, yaw, is_object=True):
+        m = Marker()
+        m.header.frame_id = "map"
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.ns = "vln_goal"
+        m.id = 0
+        m.type = Marker.ARROW
+        m.action = Marker.ADD
+        m.pose.position.x = float(x)
+        m.pose.position.y = float(y)
+        m.pose.position.z = 0.2
+        m.pose.orientation.z = math.sin(yaw / 2.0)
+        m.pose.orientation.w = math.cos(yaw / 2.0)
+        m.scale.x = 0.7
+        m.scale.y = 0.15
+        m.scale.z = 0.15
+        m.color.r = 1.0
+        m.color.g = 0.2 if is_object else 0.8
+        m.color.b = 0.1
+        m.color.a = 0.95
+        self.goal_marker_pub.publish(m)
+
+    def navigate_to_pose(self, x, y, yaw, timeout_sec=60.0) -> bool:
+        if not self.nav_client.wait_for_server(timeout_sec=5.0):
+            self.get_logger().error(
+                "Nav2 action server /navigate_to_pose not available!"
             )
             return False
-        match = res.get("match", False)
-        return match is True or str(match).lower() == "true"
+
+        goal = NavigateToPose.Goal()
+        goal.pose = PoseStamped()
+        goal.pose.header.frame_id = "map"
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x = float(x)
+        goal.pose.pose.position.y = float(y)
+        goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
+
+        accepted_evt = threading.Event()
+        result_evt = threading.Event()
+        state = {"handle": None, "status": None}
+
+        def goal_resp_cb(fut):
+            state["handle"] = fut.result()
+            accepted_evt.set()
+
+        def result_cb(fut):
+            state["status"] = fut.result().status
+            result_evt.set()
+
+        self.nav_client.send_goal_async(goal).add_done_callback(goal_resp_cb)
+        if (
+            not accepted_evt.wait(timeout=10.0)
+            or not state["handle"]
+            or not state["handle"].accepted
+        ):
+            self.get_logger().warn("Nav2 rejected goal.")
+            return False
+
+        state["handle"].get_result_async().add_done_callback(result_cb)
+        if not result_evt.wait(timeout=timeout_sec):
+            self.get_logger().warn("Nav2 goal timed out, canceling...")
+            state["handle"].cancel_goal_async()
+            return False
+
+        return state["status"] == GoalStatus.STATUS_SUCCEEDED
+
+    # -------------------- 主循环：神经符号规划 --------------------
+    def run_vln_loop(self, instruction: str):
+        self.get_logger().info(f'=== Start VLN Task (P0): "{instruction}" ===')
+        visited_frontiers = []
+        recent_frontiers = []
+        failed_obj_ids = set()
+        try:
+            # Step 0：一次解析指令并动态更新 YOLO-World 词表
+            try:
+                task_spec = self.parse_instruction(instruction)
+            except Exception as e:
+                self.get_logger().error(f"Failed to parse instruction: {e}")
+                return
+
+            time.sleep(0.8)  # 给 semantic_mapper 一点时间用新词表扫一帧
+
+            for step in range(1, self.max_steps + 1):
+                pose = self.get_robot_pose()
+                if pose is None:
+                    break
+                rx, ry, ryaw = pose
+
+                with self.lock:
+                    all_objs = list(self.objects)
+                    stable_objs = [
+                        o
+                        for o in all_objs
+                        if o.get("count", 0) >= self.min_obs_count
+                        and o["id"] not in failed_obj_ids
+                    ]
+                    map_msg = self.latest_map
+                    bgr_img = (
+                        None if self.latest_bgr is None else self.latest_bgr.copy()
+                    )
+
+                if bgr_img is None or map_msg is None:
+                    self.get_logger().warn("Waiting for camera image and /map...")
+                    time.sleep(1.0)
+                    continue
+
+                frontiers = self.extract_frontiers(
+                    map_msg,
+                    rx,
+                    ry,
+                    ryaw,
+                    stable_objs,
+                    visited_frontiers + recent_frontiers[-3:],
+                )
+
+                # Step 1：神经符号确定性打分筛选目标候选（若稳定物体里没有，放宽到 count>=1）
+                ranked = self.rank_candidates(
+                    stable_objs, rx, ry, task_spec, has_frontiers=bool(frontiers)
+                )
+                if not ranked and not frontiers:
+                    loose_objs = [o for o in all_objs if o["id"] not in failed_obj_ids]
+                    ranked = self.rank_candidates(
+                        loose_objs, rx, ry, task_spec, has_frontiers=bool(frontiers)
+                    )
+
+                cand_summary = [
+                    f"{o['label']}_{o['id']}(ctx={c},score={s:.1f})"
+                    for s, c, _, o in ranked[:3]
+                ]
+                self.get_logger().info(
+                    f"[Step {step}/{self.max_steps}] Robot=({rx:.2f},{ry:.2f}), "
+                    f"Frontiers={len(frontiers)}, RankedCandidates={cand_summary}"
+                )
+
+                # Step 2：有高分候选 -> 抵近停靠并盲核验
+                if ranked:
+                    score, ctx_hits, _, target = ranked[0]
+                    tx, ty = target["x"], target["y"]
+                    safe_pose = self.find_safe_standoff_pose(tx, ty, rx, ry, map_msg)
+                    if safe_pose is not None:
+                        gx, gy, gyaw = safe_pose
+                        standoff_err = math.hypot(gx - tx, gy - ty)
+                    else:
+                        standoff_err = float("inf")
+
+                    if safe_pose is not None and standoff_err <= 2.4:
+                        self.get_logger().info(
+                            f"Approaching top candidate {target['label']}_{target['id']} "
+                            f"(score={score:.1f}, ctx={ctx_hits}) -> Standoff ({gx:.2f}, {gy:.2f}, err={standoff_err:.2f}m)"
+                        )
+                        self.publish_goal_marker(gx, gy, gyaw, is_object=True)
+                        ok = self.navigate_to_pose(gx, gy, gyaw, timeout_sec=60.0)
+                        if ok:
+                            cur = self.get_robot_pose()
+                            final_dist = (
+                                math.hypot(cur[0] - tx, cur[1] - ty) if cur else 99.0
+                            )
+                            if final_dist <= 2.4:
+                                time.sleep(0.6)
+                                with self.lock:
+                                    verify_img = (
+                                        None
+                                        if self.latest_bgr is None
+                                        else self.latest_bgr.copy()
+                                    )
+                                    snapshot = list(self.objects)
+                                if verify_img is not None and self.verify_arrival(
+                                    instruction, verify_img
+                                ):
+                                    self.get_logger().info(
+                                        f"=== VLN Task SUCCEEDED & VERIFIED! Arrived at "
+                                        f'{target["label"]}_{target["id"]} (dist={final_dist:.2f}m) ==='
+                                    )
+                                    return
+                                self.get_logger().warn(
+                                    f'Verify FAILED at {target["label"]}_{target["id"]}, '
+                                    "blacklisting 1.5m cluster..."
+                                )
+                                for o in snapshot:
+                                    if math.hypot(o["x"] - tx, o["y"] - ty) < 1.5:
+                                        failed_obj_ids.add(o["id"])
+                                continue
+                            self.get_logger().info(
+                                f"Moved closer (dist={final_dist:.2f}m), continuing..."
+                            )
+                            continue
+                        else:
+                            self.get_logger().warn(
+                                f'Nav2 failed to reach {target["label"]}_{target["id"]}, skipping.'
+                            )
+                            failed_obj_ids.add(target["id"])
+                            continue
+                    elif frontiers:
+                        # 候选在未知区：朝离候选最近的前沿点开过去把地图扫白
+                        f_target = min(
+                            frontiers,
+                            key=lambda f: math.hypot(f["x"] - tx, f["y"] - ty),
+                        )
+                        fx, fy = f_target["x"], f_target["y"]
+                        fyaw = math.atan2(ty - fy, tx - fx)
+                        ok = self.navigate_to_pose(fx, fy, fyaw, timeout_sec=60.0)
+                        if not ok:
+                            visited_frontiers.append(
+                                (fx, fy)
+                            )  # 走不通的死缝(如窗帘缝)才永久拉黑！
+                        self.get_logger().info(
+                            f'Candidate {target["label"]}_{target["id"]} in unmapped zone; '
+                            f'exploring closest frontier F{f_target["frontier_id"]} ({fx:.2f}, {fy:.2f})...'
+                        )
+                        self.publish_goal_marker(fx, fy, fyaw, is_object=False)
+                        ok = self.navigate_to_pose(fx, fy, fyaw, timeout_sec=60.0)
+                        if ok:
+                            recent_frontiers.append((fx, fy))
+                        else:
+                            visited_frontiers.append((fx, fy))
+                        time.sleep(0.8)
+                        continue
+                    else:
+                        failed_obj_ids.add(target["id"])
+                        continue
+
+                # Step 3：暂无候选 -> 用严格 Schema VLM 结合语义地标挑选最佳探索前沿点
+                if not frontiers:
+                    self.get_logger().warn("No unexplored frontiers left. Task ended.")
+                    return
+                try:
+                    f_target = self.choose_frontier_vlm(instruction, frontiers, bgr_img)
+                except Exception as e:
+                    self.get_logger().warn(
+                        f"Frontier VLM error ({e}), falling back to F0."
+                    )
+                    f_target = frontiers[0]
+
+                fx, fy = f_target["x"], f_target["y"]
+                fyaw = math.atan2(fy - ry, fx - rx)
+                ok = self.navigate_to_pose(fx, fy, fyaw, timeout_sec=60.0)
+                if not ok:
+                    visited_frontiers.append(
+                        (fx, fy)
+                    )  # 走不通的死缝(如窗帘缝)才永久拉黑！
+                self.get_logger().info(
+                    f'Exploring frontier F{f_target["frontier_id"]} ({f_target["dir"]}, '
+                    f'open={f_target["open_size"]}, near={f_target.get("near_landmarks", [])}) '
+                    f"at ({fx:.2f}, {fy:.2f})..."
+                )
+                self.publish_goal_marker(fx, fy, fyaw, is_object=False)
+                ok = self.navigate_to_pose(fx, fy, fyaw, timeout_sec=60.0)
+                if ok:
+                    recent_frontiers.append((fx, fy))
+                else:
+                    visited_frontiers.append((fx, fy))
+                time.sleep(0.8)
+
+            self.get_logger().warn("Reached max_steps without completing task.")
+        finally:
+            self.task_running = False
 
 
 def main():

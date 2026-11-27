@@ -10,18 +10,13 @@ def generate_launch_description():
     pkg_gazebo_ros = get_package_share_directory("gazebo_ros")
     pkg_tb3_gazebo = get_package_share_directory("turtlebot3_gazebo")
 
-    house_dir = os.path.expanduser(
-        "~/place/vln_nav_ws/worlds/aws-robomaker-small-house-world"
-    )
-    world = os.path.join(house_dir, "worlds", "small_house.world")
-    house_models = os.path.join(house_dir, "models")
+    ws_dir = os.path.dirname(os.path.abspath(__file__))
+    house_dir = os.path.join(ws_dir, 'worlds', 'aws-robomaker-small-house-world')
+    world = os.path.join(house_dir, 'worlds', 'small_house.world')
+    house_models = os.path.join(house_dir, 'models')
 
-    urdf_path = os.path.expanduser(
-        "~/place/vln_nav_ws/models/turtlebot3_waffle_rgbd/model.urdf"
-    )
-    sdf_path = os.path.expanduser(
-        "~/place/vln_nav_ws/models/turtlebot3_waffle_rgbd/model.sdf"
-    )
+    urdf_path = os.path.join(ws_dir, 'models', 'turtlebot3_waffle_rgbd', 'model.urdf')
+    sdf_path = os.path.join(ws_dir, 'models', 'turtlebot3_waffle_rgbd', 'model.sdf')
 
     # 自动把新房子家具模型目录拼进 GAZEBO_MODEL_PATH，并禁用联网防卡顿
     old_model_path = os.environ.get("GAZEBO_MODEL_PATH", "")

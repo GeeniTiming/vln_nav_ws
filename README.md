@@ -4,6 +4,9 @@ A zero-shot, end-to-end **Vision-Language Navigation (VLN)** stack running in re
 
 Designed for **Zero-Shot Unseen Environments** (building both geometric and 3D semantic maps from scratch during exploration) with clean ROS 2 hardware abstraction for seamless transfer from Gazebo simulation to real quadruped/humanoid robots (e.g., Unitree Go2 / G1, DeepRobotics M20).
 
+## Demo (Zero-Shot Unseen Multi-Room VLN, 3× Speed)
+https://github.com/user-attachments/assets/147363ea-4ed8-444f-8647-a9cdb3524fbe
+
 ## System Architecture (Three-Scale Dual-System VLN)
 
 ```mermaid

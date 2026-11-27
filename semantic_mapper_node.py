@@ -31,7 +31,7 @@ class SemanticMapperNode(Node):
             "classes",
             "sofa,couch,bed,dining table,table,chair,refrigerator,tv,bookshelf,cabinet,desk,door",
         )
-        self.declare_parameter("conf", 0.48)
+        self.declare_parameter("conf", 0.35)
         self.declare_parameter("process_interval", 0.5)  # 2Hz 关键帧节流
         self.declare_parameter("merge_distance", 1.2)  # 同类物体 0.8m 内融合
 

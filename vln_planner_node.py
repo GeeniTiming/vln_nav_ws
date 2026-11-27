@@ -299,6 +299,26 @@ class VLNPlannerNode(Node):
             scored.append((score, ctx_hits, dist, o))
 
         scored.sort(key=lambda x: x[0], reverse=True)
+        # 兜底：若目标本身(如纯白餐桌)因低对比度漏检，但周围上下文物体(如 >=3 把椅子)已聚成簇，直接用质心当候选！
+        if not scored and min_ctx >= 3 and context_labels:
+            ctx_objs = [o for o in objects if self._label_matches(o['label'], context_labels)]
+            for o in ctx_objs:
+                group = [c for c in ctx_objs if math.hypot(c['x'] - o['x'], c['y'] - o['y']) <= 2.2]
+                if len(group) >= 3:
+                    mx = sum(c['x'] for c in group) / len(group)
+                    my = sum(c['y'] for c in group) / len(group)
+                    dist = math.hypot(mx - rx, my - ry)
+                    virtual_obj = {
+                        'id': o['id'],
+                        'label': f"{target_labels[0]}_cluster",
+                        'x': round(mx, 2),
+                        'y': round(my, 2),
+                        'count': len(group),
+                    }
+                    scored.append((1.0 + 1.5 * len(group) - 0.05 * dist, len(group), dist, virtual_obj))
+                    break
+
+        scored.sort(key=lambda x: x[0], reverse=True)
         return scored
 
     # -------------------- 定位、安全停靠点与连通域前沿提取 --------------------
@@ -353,7 +373,7 @@ class VLNPlannerNode(Node):
 
         best = None
         best_dist = float("inf")
-        for radius in (1.55, 1.80, 2.05, 1.25):
+        for radius in (1.95, 2.25, 1.65, 1.35):
             for k in range(16):
                 ang = 2.0 * math.pi * k / 16.0
                 cx = tx + radius * math.cos(ang)
@@ -444,7 +464,7 @@ class VLNPlannerNode(Node):
                 if d_robot < 0.5:
                     continue
                 if any(
-                    math.hypot(wx - vx, wy - vy) < 1.3 for vx, vy in visited_frontiers
+                    math.hypot(wx - vx, wy - vy) < 0.75 for vx, vy in visited_frontiers
                 ):
                     continue
                 clusters.append((area, d_robot, wx, wy))
@@ -455,7 +475,7 @@ class VLNPlannerNode(Node):
                 clusters = [t for t in clusters if t[0] >= 15]
 
         # 经典 Next-Best-View 信息增益排序：优先“大开口 + 顺路”，绝不倒退 8 米钻小缝
-        clusters.sort(key=lambda t: t[0] / (1.0 + 0.4 * t[1]), reverse=True)
+        clusters.sort(key=lambda t: min(t[0], 120) / (1.0 + 1.0 * t[1]), reverse=True)
 
         selected = []
         for area, d_robot, wx, wy in clusters:
@@ -744,7 +764,7 @@ class VLNPlannerNode(Node):
                     ry,
                     ryaw,
                     stable_objs,
-                    visited_frontiers + recent_frontiers[-10:],
+                    visited_frontiers + recent_frontiers[-2:],
                 )
 
                 # Step 1：神经符号确定性打分筛选目标候选（若稳定物体里没有，放宽到 count>=1）
@@ -806,7 +826,7 @@ class VLNPlannerNode(Node):
                     else:
                         standoff_err = float("inf")
 
-                    if safe_pose is not None and standoff_err <= 2.4:
+                    if safe_pose is not None and standoff_err <= 2.6:
                         self.get_logger().info(
                             f"Approaching top candidate {target['label']}_{target['id']} "
                             f"(score={score:.1f}, ctx={ctx_hits}) -> Standoff ({gx:.2f}, {gy:.2f}, err={standoff_err:.2f}m)"
@@ -818,7 +838,7 @@ class VLNPlannerNode(Node):
                             final_dist = (
                                 math.hypot(cur[0] - tx, cur[1] - ty) if cur else 99.0
                             )
-                            if final_dist <= 2.4:
+                            if final_dist <= 2.6:
                                 if self.active_verify_arrival(instruction, task_spec):
                                     self.get_logger().info(
                                         f'=== VLN Task SUCCEEDED & VERIFIED! Arrived at '
@@ -908,11 +928,6 @@ class VLNPlannerNode(Node):
 
                 fx, fy = f_target["x"], f_target["y"]
                 fyaw = math.atan2(fy - ry, fx - rx)
-                ok = self.navigate_to_pose(fx, fy, fyaw, timeout_sec=60.0)
-                if not ok:
-                    visited_frontiers.append(
-                        (fx, fy)
-                    )  # 走不通的死缝(如窗帘缝)才永久拉黑！
                 self.get_logger().info(
                     f'Exploring frontier F{f_target["frontier_id"]} ({f_target["dir"]}, '
                     f'open={f_target["open_size"]}, near={f_target.get("near_landmarks", [])}) '

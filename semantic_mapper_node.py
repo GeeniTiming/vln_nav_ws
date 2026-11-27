@@ -17,6 +17,8 @@ from std_msgs.msg import String
 from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
+from nav_msgs.msg import OccupancyGrid
+from rclpy.qos import DurabilityPolicy, QoSProfile
 
 
 class SemanticMapperNode(Node):
@@ -74,6 +76,11 @@ class SemanticMapperNode(Node):
         )
         self.create_subscription(String, "/semantic_map/reset", self.reset_cb, 10)
 
+        # 订阅 OccupancyGrid 地图，方便后续做语义地图融合
+        self.latest_map = None
+        map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(OccupancyGrid, '/map', self.map_cb, map_qos)
+
         self.get_logger().info(
             f"SemanticMapper started. Calling {self.detect_url} at "
             f"{1.0 / self.process_interval:.1f} Hz."
@@ -89,6 +96,40 @@ class SemanticMapperNode(Node):
                 f"Got CameraInfo: fx={self.fx:.1f}, fy={self.fy:.1f}, "
                 f"cx={self.cx:.1f}, cy={self.cy:.1f}"
             )
+
+    def map_cb(self, msg: OccupancyGrid):
+        self.latest_map = msg
+
+    def is_occluded_by_wall(self, x0: float, y0: float, x1: float, y1: float) -> bool:
+        """射线穿墙/穿窗检测：若相机到投影点之间连续撞到 /map 实心障碍，丢弃该穿墙误投影"""
+        m = self.latest_map
+        if m is None:
+            return False
+        res = m.info.resolution
+        ox, oy = m.info.origin.position.x, m.info.origin.position.y
+        w, h = m.info.width, m.info.height
+        dist = math.hypot(x1 - x0, y1 - y0)
+        if dist < 0.6:
+            return False
+
+        steps = max(4, int(dist / (res * 0.5)))
+        consec_occ = 0
+        # 只查路径 15% ~ 82% 中段，避开机器人自身边缘和目标物体自身表面
+        for k in range(int(steps * 0.15), int(steps * 0.82)):
+            t = k / float(steps)
+            wx = x0 + t * (x1 - x0)
+            wy = y0 + t * (y1 - y0)
+            gx = int((wx - ox) / res)
+            gy = int((wy - oy) / res)
+            if 0 <= gx < w and 0 <= gy < h:
+                val = m.data[gy * w + gx]
+                if val >= 50:
+                    consec_occ += 1
+                    if consec_occ >= 2:  # 连续 2 格实心墙，确认穿墙/穿窗
+                        return True
+                else:
+                    consec_occ = 0
+        return False
 
     def set_classes_cb(self, msg: String):
         new_cls = msg.data.strip()
@@ -174,7 +215,7 @@ class SemanticMapperNode(Node):
                     continue
 
                 patch = depth[cy1:cy2, cx1:cx2]
-                valid = patch[np.isfinite(patch) & (patch > 0.2) & (patch < 4.5)]
+                valid = patch[np.isfinite(patch) & (patch > 0.2) & (patch < 5.5)]
                 if valid.size < 10:
                     continue
 
@@ -191,6 +232,9 @@ class SemanticMapperNode(Node):
                 pt_cam.point.z = float(z)
 
                 pt_map = do_transform_point(pt_cam, transform)
+                cam_x, cam_y = transform.transform.translation.x, transform.transform.translation.y
+                if self.is_occluded_by_wall(cam_x, cam_y, pt_map.point.x, pt_map.point.y):
+                    continue
                 self.update_scene_graph(
                     label, pt_map.point.x, pt_map.point.y, pt_map.point.z, score
                 )

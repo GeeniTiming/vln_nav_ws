@@ -11,7 +11,7 @@ import rclpy
 import requests
 from action_msgs.msg import GoalStatus
 from cv_bridge import CvBridge
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, Twist
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import OccupancyGrid
 from rclpy.action import ActionClient
@@ -62,6 +62,20 @@ VERIFY_JUDGE_SCHEMA = {
     "additionalProperties": False,
 }
 
+VISUAL_GUIDE_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'reason': {'type': 'string'},
+        'seen_target_in_view': {'type': 'boolean'},
+        'horizontal_pos': {
+            'type': 'string',
+            'enum': ['left', 'center', 'right', 'none'],
+        },
+    },
+    'required': ['reason', 'seen_target_in_view', 'horizontal_pos'],
+    'additionalProperties': False,
+}
+
 
 class VLNPlannerNode(Node):
     def __init__(self):
@@ -98,6 +112,7 @@ class VLNPlannerNode(Node):
         self.set_classes_pub = self.create_publisher(
             String, "/semantic_map/set_classes", 10
         )
+        self.cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel", 10)
 
         self.get_logger().info(
             f"VLNPlanner P0 (Neuro-Symbolic + Strict Schema) ready (model={self.vlm_model})."
@@ -434,7 +449,13 @@ class VLNPlannerNode(Node):
                     continue
                 clusters.append((area, d_robot, wx, wy))
 
-        clusters.sort(key=lambda t: (t[0], -t[1]), reverse=True)
+        if clusters:
+            max_area = max(t[0] for t in clusters)
+            if max_area >= 40:
+                clusters = [t for t in clusters if t[0] >= 15]
+
+        # 经典 Next-Best-View 信息增益排序：优先“大开口 + 顺路”，绝不倒退 8 米钻小缝
+        clusters.sort(key=lambda t: t[0] / (1.0 + 0.4 * t[1]), reverse=True)
 
         selected = []
         for area, d_robot, wx, wy in clusters:
@@ -502,77 +523,112 @@ class VLNPlannerNode(Node):
         return next((f for f in frontiers if f["frontier_id"] == fid), frontiers[0])
 
     # -------------------- 两步盲核验（P0-1：严格 Schema 强制 reason + match） --------------------
-    def verify_arrival(self, instruction: str, bgr_img) -> bool:
+    def rotate_in_place(self, angle_rad: float, angular_speed: float = 0.55):
+        """原地平滑微转指定角度（正=左转，负=右转），用于主动多视角核验"""
+        duration = abs(angle_rad) / angular_speed
+        cmd = Twist()
+        cmd.angular.z = angular_speed if angle_rad >= 0 else -angular_speed
+        t_end = time.time() + duration
+        while time.time() < t_end:
+            self.cmd_vel_pub.publish(cmd)
+            time.sleep(0.05)
+        stop = Twist()
+        for _ in range(4):
+            self.cmd_vel_pub.publish(stop)
+            time.sleep(0.05)
+
+    def active_verify_arrival(self, instruction: str, task_spec: dict) -> bool:
+        """P1-2 主动感知核验：依次检查 0° -> +25°(左) -> -25°(右) 三个视角，防桌腿遮挡误杀真目标"""
+        angles = [
+            ('center 0°', 0.0),
+            ('left +25°', math.radians(25.0)),
+            ('right -25°', math.radians(-50.0)),  # 从 +25° 往右转 50° 到达 -25°
+        ]
+        for view_name, delta_rad in angles:
+            if abs(delta_rad) > 1e-3:
+                self.get_logger().info(f'Active Look-Around: rotating to {view_name}...')
+                self.rotate_in_place(delta_rad)
+            time.sleep(0.5)  # 等画面静止清晰
+            with self.lock:
+                img = None if self.latest_bgr is None else self.latest_bgr.copy()
+            if img is not None and self.verify_arrival(instruction, img, task_spec):
+                return True
+        # 三个角度都没过，回正 -25° -> 0°
+        self.rotate_in_place(math.radians(25.0))
+        return False
+
+    def verify_arrival(self, instruction: str, bgr_img, task_spec: dict = None) -> bool:
         small = cv2.resize(bgr_img, (480, 360))
-        ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        ok, buf = cv2.imencode('.jpg', small, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         if not ok:
             return False
-        img_b64 = base64.b64encode(buf.tobytes()).decode("utf-8")
+        img_b64 = base64.b64encode(buf.tobytes()).decode('utf-8')
 
         # Step 1：盲看图（零剧透）
         t0 = time.time()
         cap_resp = requests.post(
             self.vlm_url,
             json={
-                "model": self.vlm_model,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": (
-                                    "Describe strictly and factually what furniture or objects are "
-                                    "clearly visible in the center of this room photo "
-                                    "(include object type, color, shape, and exact chair count if any). "
-                                    "Answer in ONE short sentence."
-                                ),
-                            },
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:image/jpeg;base64,{img_b64}"
-                                },
-                            },
-                        ],
-                    }
-                ],
-                "temperature": 0.0,
-                "max_tokens": 80,
+                'model': self.vlm_model,
+                'messages': [{
+                    'role': 'user',
+                    'content': [
+                        {
+                            'type': 'text',
+                            'text': (
+                                'Describe strictly and factually what furniture or objects are '
+                                'clearly visible in the center of this room photo '
+                                '(include object type, color, shape, and exact count of chairs if any). '
+                                'Answer in ONE short sentence.'
+                            ),
+                        },
+                        {'type': 'image_url', 'image_url': {'url': f'data:image/jpeg;base64,{img_b64}'}},
+                    ],
+                }],
+                'temperature': 0.0,
+                'max_tokens': 80,
             },
             timeout=30.0,
         )
         if not cap_resp.ok:
-            self.get_logger().warn(
-                f"Blind caption HTTP {cap_resp.status_code}: {cap_resp.text}"
-            )
+            self.get_logger().warn(f'Blind caption HTTP {cap_resp.status_code}: {cap_resp.text}')
             return False
-        blind_caption = cap_resp.json()["choices"][0]["message"]["content"].strip()
+        blind_caption = cap_resp.json()['choices'][0]['message']['content'].strip()
 
-        # Step 2：严格 JSON Schema 裁判（100% 保证返回 reason + boolean match）
+        # Step 2：通用严格 Schema 裁判（不再硬编码任何具体家具示例）
         judge_prompt = (
             f'User target: "{instruction}"\n'
             f'Observed caption: "{blind_caption}"\n\n'
-            "Rules:\n"
-            "1. The main target furniture category requested by the user MUST be explicitly mentioned "
-            "in the Observed caption (e.g., if user asks for a table, caption must mention a table; "
-            "a bed, sofa, wardrobe, weight bench, or stove alone is NOT a match).\n"
-            "2. If user specifies 4 chairs around a table, seeing 3 or 4 chairs (due to occlusion) "
-            "around a table counts as a match, whereas 1-2 chairs (small balcony table) does NOT match; "
-            'minor omitted adjectives like "rectangular" are OK.\n'
+            'Rules:\n'
+            '1. The main target furniture category requested by the user MUST be explicitly mentioned '
+            'in the Observed caption (do NOT confuse chair/sofa/bed/table/stove).\n'
+            '2. If a color is requested (e.g. white), it must not contradict the caption (e.g. orange != white).\n'
+            '3. If a count >= 3 is requested (e.g. 4 chairs), seeing +/-1 due to occlusion is OK, '
+            'but 1 or 2 items does NOT match a request for 4.\n'
         )
         res, _ = self.call_vlm_schema(
-            [{"role": "user", "content": judge_prompt}],
-            "verify_judge",
+            [{'role': 'user', 'content': judge_prompt}],
+            'verify_judge',
             VERIFY_JUDGE_SCHEMA,
             max_tokens=120,
         )
         total_ms = (time.time() - t0) * 1000.0
+        matched = bool(res.get('match', False))
+
+        # Step 3：神经符号数量硬校验（彻底拦截 3B 把 "an orange chair" 幻觉成 "four chairs"！）
+        min_ctx = (task_spec or {}).get('min_context_count', 0)
+        if matched and min_ctx >= 3:
+            cap_low = blind_caption.lower()
+            plural_ok_tokens = ('three', 'four', 'five', 'six', '3', '4', '5', '6', 'several', 'multiple', 'many')
+            if not any(tok in cap_low for tok in plural_ok_tokens):
+                matched = False
+                res['match'] = False
+                res['reason'] = f'Neuro-Symbolic Guard rejected: required count>={min_ctx}, caption lacks plural >=3.'
+
         self.get_logger().info(
             f'Blind Verify ({total_ms:.0f}ms) | Caption="{blind_caption}" | Judge={res}'
         )
-        return bool(res.get("match", False))
-
+        return matched
     # -------------------- Nav2 执行与 RViz Marker --------------------
     def publish_goal_marker(self, x, y, yaw, is_object=True):
         m = Marker()
@@ -647,6 +703,7 @@ class VLNPlannerNode(Node):
         visited_frontiers = []
         recent_frontiers = []
         failed_obj_ids = set()
+        unmapped_attempts = {}
         try:
             # Step 0：一次解析指令并动态更新 YOLO-World 词表
             try:
@@ -687,7 +744,7 @@ class VLNPlannerNode(Node):
                     ry,
                     ryaw,
                     stable_objs,
-                    visited_frontiers + recent_frontiers[-3:],
+                    visited_frontiers + recent_frontiers[-10:],
                 )
 
                 # Step 1：神经符号确定性打分筛选目标候选（若稳定物体里没有，放宽到 count>=1）
@@ -708,6 +765,35 @@ class VLNPlannerNode(Node):
                     f"[Step {step}/{self.max_steps}] Robot=({rx:.2f},{ry:.2f}), "
                     f"Frontiers={len(frontiers)}, RankedCandidates={cand_summary}"
                 )
+
+                # Step 1.5：优先视觉直觉引导！如果眼前画面里已经直接看到目标，先沿视觉射线笔直靠近！
+                has_strong_cand = bool(
+                    ranked and (
+                        task_spec['min_context_count'] < 2
+                        or ranked[0][1] >= max(2, task_spec['min_context_count'] - 1)
+                    )
+                )
+                if not has_strong_cand:
+                    try:
+                        vg = self.check_visual_guidance(instruction, bgr_img)
+                    except Exception as e:
+                        self.get_logger().warn(f'Visual guidance error: {e}')
+                        vg = {'seen_target_in_view': False, 'horizontal_pos': 'none'}
+
+                    pos_key = vg.get('horizontal_pos', 'none')
+                    if vg.get('seen_target_in_view') and pos_key in ('left', 'center', 'right'):
+                        offset = {'left': 0.35, 'center': 0.0, 'right': -0.35}[pos_key]
+                        ray_yaw = ryaw + offset
+                        ray_pose = self.find_waypoint_along_ray(rx, ry, ray_yaw, map_msg, max_dist=2.6)
+                        if ray_pose is not None:
+                            gx, gy, gyaw = ray_pose
+                            self.get_logger().info(
+                                f'Visual Target Spotted ({pos_key})! Advancing along visual ray -> ({gx:.2f}, {gy:.2f})'
+                            )
+                            self.publish_goal_marker(gx, gy, gyaw, is_object=True)
+                            self.navigate_to_pose(gx, gy, gyaw, timeout_sec=45.0)
+                            time.sleep(0.6)
+                            continue
 
                 # Step 2：有高分候选 -> 抵近停靠并盲核验
                 if ranked:
@@ -733,29 +819,21 @@ class VLNPlannerNode(Node):
                                 math.hypot(cur[0] - tx, cur[1] - ty) if cur else 99.0
                             )
                             if final_dist <= 2.4:
-                                time.sleep(0.6)
-                                with self.lock:
-                                    verify_img = (
-                                        None
-                                        if self.latest_bgr is None
-                                        else self.latest_bgr.copy()
-                                    )
-                                    snapshot = list(self.objects)
-                                if verify_img is not None and self.verify_arrival(
-                                    instruction, verify_img
-                                ):
+                                if self.active_verify_arrival(instruction, task_spec):
                                     self.get_logger().info(
-                                        f"=== VLN Task SUCCEEDED & VERIFIED! Arrived at "
+                                        f'=== VLN Task SUCCEEDED & VERIFIED! Arrived at '
                                         f'{target["label"]}_{target["id"]} (dist={final_dist:.2f}m) ==='
                                     )
                                     return
+                                with self.lock:
+                                    snapshot = list(self.objects)
                                 self.get_logger().warn(
-                                    f'Verify FAILED at {target["label"]}_{target["id"]}, '
-                                    "blacklisting 1.5m cluster..."
+                                    f'Active Verify FAILED (all 3 angles) at {target["label"]}_{target["id"]}, '
+                                    'blacklisting 1.5m cluster...'
                                 )
                                 for o in snapshot:
-                                    if math.hypot(o["x"] - tx, o["y"] - ty) < 1.5:
-                                        failed_obj_ids.add(o["id"])
+                                    if math.hypot(o['x'] - tx, o['y'] - ty) < 1.5:
+                                        failed_obj_ids.add(o['id'])
                                 continue
                             self.get_logger().info(
                                 f"Moved closer (dist={final_dist:.2f}m), continuing..."
@@ -769,6 +847,14 @@ class VLNPlannerNode(Node):
                             continue
                     elif frontiers:
                         # 候选在未知区：朝离候选最近的前沿点开过去把地图扫白
+                        tid = target['id']
+                        unmapped_attempts[tid] = unmapped_attempts.get(tid, 0) + 1
+                        if unmapped_attempts[tid] > 3:
+                            self.get_logger().warn(
+                                f'Candidate {target["label"]}_{tid} unmapped for >3 steps, skipping!'
+                            )
+                            failed_obj_ids.add(tid)
+                            continue
                         f_target = min(
                             frontiers,
                             key=lambda f: math.hypot(f["x"] - tx, f["y"] - ty),
@@ -801,7 +887,19 @@ class VLNPlannerNode(Node):
                     self.get_logger().warn("No unexplored frontiers left. Task ended.")
                     return
                 try:
-                    f_target = self.choose_frontier_vlm(instruction, frontiers, bgr_img)
+                    # 只有当存在多个带不同地标的房间级大开口时，才让 VLM 按语义挑房间；否则直接走 NBV 最高分 F0（零幻觉！）
+                    big_semantic = [
+                        f for f in frontiers
+                        if f['open_size'] >= 30 and f.get('near_landmarks')
+                    ]
+                    if len(big_semantic) >= 2:
+                        try:
+                            f_target = self.choose_frontier_vlm(instruction, big_semantic, bgr_img)
+                        except Exception as e:
+                            self.get_logger().warn(f'Frontier VLM error ({e}), falling back to F0.')
+                            f_target = frontiers[0]
+                    else:
+                        f_target = frontiers[0]
                 except Exception as e:
                     self.get_logger().warn(
                         f"Frontier VLM error ({e}), falling back to F0."
@@ -831,6 +929,59 @@ class VLNPlannerNode(Node):
             self.get_logger().warn("Reached max_steps without completing task.")
         finally:
             self.task_running = False
+
+    def check_visual_guidance(self, instruction: str, bgr_img):
+        """远距视觉引导：直接看当前高清画面，判断目标是否已在视野中及左/中/右方位"""
+        small = cv2.resize(bgr_img, (480, 360))
+        ok, buf = cv2.imencode('.jpg', small, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return {'seen_target_in_view': False, 'horizontal_pos': 'none'}
+        img_b64 = base64.b64encode(buf.tobytes()).decode('utf-8')
+
+        prompt = (
+            'Look carefully at this robot camera image, including the middle and far background.\n'
+            f'User target: "{instruction}"\n'
+            'Can you ALREADY see the user target (e.g., the dining table with blue chairs, or the white sofa) '
+            'somewhere in this image?\n'
+            '- If YES, set seen_target_in_view=true and horizontal_pos to "left", "center", or "right" '
+            'according to where the target sits in the image.\n'
+            '- If NO (only seeing unrelated furniture like a single orange chair, bed, workout bench, or empty wall), '
+            'set seen_target_in_view=false and horizontal_pos="none".'
+        )
+        res, ms = self.call_vlm_schema(
+            [{
+                'role': 'user',
+                'content': [
+                    {'type': 'text', 'text': prompt},
+                    {'type': 'image_url', 'image_url': {'url': f'data:image/jpeg;base64,{img_b64}'}},
+                ],
+            }],
+            'visual_guide',
+            VISUAL_GUIDE_SCHEMA,
+            max_tokens=100,
+        )
+        self.get_logger().info(f'Visual Guidance ({ms:.0f}ms): {res}')
+        return res
+
+    def find_waypoint_along_ray(self, rx, ry, target_yaw, map_msg, max_dist=2.6):
+        """沿视觉射线方向在 /map 上找最远的安全可通行点（最多前进 max_dist 米）"""
+        if map_msg is None:
+            return rx + 1.5 * math.cos(target_yaw), ry + 1.5 * math.sin(target_yaw), target_yaw
+        w, h = map_msg.info.width, map_msg.info.height
+        grid = np.array(map_msg.data, dtype=np.int8).reshape((h, w))
+
+        best = None
+        for d in np.arange(0.7, max_dist + 0.05, 0.15):
+            cx = rx + d * math.cos(target_yaw)
+            cy = ry + d * math.sin(target_yaw)
+            gx, gy = self.world_to_grid(cx, cy, map_msg)
+            if gx < 4 or gx >= w - 4 or gy < 4 or gy >= h - 4:
+                break
+            if grid[gy, gx] >= 50:  # 碰到真实障碍物停止推进
+                break
+            if self.is_cell_safe(grid, gx, gy, margin_cells=4):
+                best = (float(cx), float(cy), float(target_yaw))
+        return best
 
 
 def main():

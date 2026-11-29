@@ -58,6 +58,61 @@ flowchart LR
 - **VLM Latency**: ~0.4–0.6 s (Instruction Parsing) / ~1.0–1.6 s (Visual Verification & Frontier Selection)
 - **Total VRAM Footprint**: ~9.5–10.5 GiB / 12 GiB (Gazebo RGB-D + RViz2 + TensorRT YOLO-World + vLLM AWQ running concurrently)
 
+## Prerequisites & Environment Setup
+
+> **Architecture Note**: To completely avoid dependency conflicts between ROS 2 Humble (system Python 3.10 / `cv_bridge`) and PyTorch/vLLM/TensorRT, this project strictly separates the **ROS 2 System Environment** and the **AI Microservices Conda Environment (`vln_ai`)**.
+
+### Tested Environment
+- **OS**: Ubuntu 22.04 LTS
+- **ROS**: ROS 2 Humble (`ros-humble-desktop-full`)
+- **GPU**: NVIDIA RTX 3060 (12 GB VRAM), CUDA 12.9
+- **Inference Stack**: `torch==2.11.0+cu129`, `vllm==0.24.0`, `ultralytics`, `tensorrt`
+
+### 1. ROS 2 Humble System Dependencies (System Terminal — No Conda)
+```bash
+sudo apt update
+sudo apt install -y \
+  ros-humble-navigation2 \
+  ros-humble-nav2-bringup \
+  ros-humble-slam-toolbox \
+  ros-humble-gazebo-ros-pkgs \
+  ros-humble-turtlebot3-gazebo \
+  ros-humble-turtlebot3-description \
+  ros-humble-cv-bridge \
+  ros-humble-message-filters \
+  ros-humble-tf2-geometry-msgs \
+  python3-requests
+
+# (Optional) Xbox 360 joystick teleoperation
+sudo apt install -y ros-humble-joy ros-humble-teleop-twist-joy joystick
+```
+
+### 2. Isolated AI Microservices Environment (`vln_ai` Conda Env)
+```bash
+# 1. Create Conda env and isolate it from ROS 2 PYTHONPATH & ~/.local packages
+conda create -n vln_ai python=3.10 -y
+conda activate vln_ai
+conda env config vars set PYTHONPATH="" PYTHONNOUSERSITE=1
+conda deactivate && conda activate vln_ai
+
+# 2. Install vLLM + matched PyTorch (CUDA 12.9 wheels)
+# (If your host uses CUDA 13.0+, you can run `pip install vllm` directly.)
+pip install vllm==0.24.0 \
+  --extra-index-url https://wheels.vllm.ai/0.24.0/cu129/ \
+  --extra-index-url https://download.pytorch.org/whl/cu129
+
+# 3. Install YOLO-World, FastAPI, and TensorRT export dependencies
+pip install ultralytics fastapi uvicorn opencv-python pillow python-multipart \
+            tensorrt onnx onnxslim onnxruntime-gpu
+
+# 4. Verify all GPU backends coexist cleanly
+python -c "import torch, ultralytics, vllm, tensorrt; print('torch:', torch.__version__, 'cuda:', torch.cuda.is_available(), 'vllm:', vllm.__version__)"
+```
+
+### 3. Network & Mirror Tips (Optional)
+- If downloading `Qwen/Qwen2.5-VL-3B-Instruct-AWQ` from Hugging Face is slow, set `export HF_ENDPOINT=https://hf-mirror.com` before running `vllm serve`.
+- `launch_small_house_rgbd.py` automatically sets `GAZEBO_MODEL_DATABASE_URI=""` and appends the local `aws-robomaker-small-house-world/models` path so Gazebo launches offline in seconds.
+
 ## Quick Start
 
 ### 1. Clone with Submodule (`aws-robomaker-small-house-world`)

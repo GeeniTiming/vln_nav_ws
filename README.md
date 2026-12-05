@@ -1,4 +1,4 @@
-# Edge-VLN: Hierarchical Neuro-Symbolic Vision-Language Navigation on Consumer GPU
+# ROS2-SG-VLN: Zero-Shot Hierarchical Vision-Language Navigation on Consumer GPU
 
 A zero-shot, end-to-end **Vision-Language Navigation (VLN)** stack running in real time on a **single consumer RTX 3060 (12GB VRAM)**, built with **ROS 2 Humble**, **Nav2**, **vLLM (`Qwen2.5-VL-3B-Instruct-AWQ`)**, and a **TensorRT FP16 Hybrid Open-Vocabulary 3D Semantic Mapper (`YOLO-World`)**.
 
@@ -117,7 +117,7 @@ python -c "import torch, ultralytics, vllm, tensorrt; print('torch:', torch.__ve
 
 ### 1. Clone with Submodule (`aws-robomaker-small-house-world`)
 ```bash
-git clone --recursive <YOUR_GITHUB_REPO_URL>
+git clone --recursive https://github.com/GeeniTiming/vln_nav_ws.git
 cd vln_nav_ws
 ```
 

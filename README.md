@@ -45,17 +45,22 @@ vln_nav_ws/
 ├── src/
 │   ├── vln_interfaces/          # Strongly typed ROS 2 messages & services (.msg / .srv)
 │   ├── vln_semantic_mapper/     # High-frequency C++17 3D semantic mapper (rclcpp + TF2 + libcurl)
-│   └── vln_planner/             # Modular Python neuro-symbolic VLN planner
-│       └── vln_planner/
-│           ├── vlm_client.py        # Pure Python vLLM + XGrammar JSON Schema client
-│           ├── frontier_explorer.py # Pure geometric NBV frontier & neuro-symbolic scoring
-│           └── planner_node.py      # ROS 2 orchestrator (Nav2 Action + SetVocab client)
+│   ├── vln_planner/             # Modular Python neuro-symbolic VLN planner
+│   │   └── vln_planner/
+│   │       ├── vlm_client.py        # Pure Python vLLM + XGrammar JSON Schema client
+│   │       ├── frontier_explorer.py # Pure geometric NBV frontier & neuro-symbolic scoring
+│   │       └── planner_node.py      # ROS 2 orchestrator (Nav2 Action + SetVocab client)
+│   └── vln_bringup/             # Unified ROS 2 bringup, configs, models & RViz presets
+│       ├── launch/
+│       │   ├── sim_world.launch.py  # Gazebo Small House + RGB-D robot spawn
+│       │   └── vln_system.launch.py # One-command staggered launch for full stack
+│       ├── config/
+│       │   ├── nav2_params.yaml     # Tuned Nav2 + SLAM parameters
+│       │   └── vln_params.yaml      # Externalized mapper & planner parameters
+│       ├── models/                  # Custom TurtleBot3 Waffle RGB-D Gazebo/URDF description
+│       └── rviz/vln_viz.rviz        # RViz2 visualization preset
 ├── ai_services/                 # Isolated Conda (vln_ai) perception server & TRT benchmark
-├── worlds/                      # aws-robomaker-small-house-world Git Submodule (with COLCON_IGNORE)
-├── models/                      # Custom TurtleBot3 Waffle RGB-D Gazebo/URDF description
-├── launch_small_house_rgbd.py   # Gazebo simulation + robot launch
-├── nav2_params.yaml             # Tuned Nav2 + SLAM parameters
-└── vln_viz.rviz                 # RViz2 visualization preset
+└── worlds/                      # aws-robomaker-small-house-world Git Submodule (with COLCON_IGNORE)
 ```
 
 ## Key Features
@@ -140,7 +145,7 @@ python -c "import torch, ultralytics, vllm, tensorrt; print('torch:', torch.__ve
 
 ### 3. Network & Mirror Tips (Optional)
 - If downloading `Qwen/Qwen2.5-VL-3B-Instruct-AWQ` from Hugging Face is slow, set `export HF_ENDPOINT=https://hf-mirror.com` before running `vllm serve`.
-- `launch_small_house_rgbd.py` automatically sets `GAZEBO_MODEL_DATABASE_URI=""` and appends the local `aws-robomaker-small-house-world/models` path so Gazebo launches offline in seconds.
+- `vln_bringup/launch/sim_world.launch.py` automatically sets `GAZEBO_MODEL_DATABASE_URI=""` and appends the local `aws-robomaker-small-house-world/models` path so Gazebo launches offline in seconds.
 
 ## Quick Start
 
@@ -174,24 +179,39 @@ uvicorn perception_server:app --host 127.0.0.1 --port 8001
 ```
 
 ### 4. Launch ROS 2 Humble Simulation & VLN Stack (System Terminal, No Conda)
+
+#### Option A (Recommended): One-Command Bringup
+```bash
+source install/setup.bash
+ros2 launch vln_bringup vln_system.launch.py
+# Optional flags: use_rviz:=false | use_sim:=false (for real-robot deployment)
+```
+
+#### Option B: Step-by-Step Modular Launch (for Debugging Individual Terminals)
 ```bash
 # Terminal 3: Gazebo Small House + Custom RGB-D Robot (0.75m height, 83deg FOV)
-ros2 launch launch_small_house_rgbd.py
+source install/setup.bash
+ros2 launch vln_bringup sim_world.launch.py
 
 # Terminal 4: SLAM Toolbox + Nav2
+source install/setup.bash
 ros2 launch nav2_bringup bringup_launch.py \
-  use_sim_time:=True slam:=True map:=none params_file:=$(pwd)/nav2_params.yaml
+  use_sim_time:=True slam:=True map:=none \
+  params_file:=$(ros2 pkg prefix vln_bringup)/share/vln_bringup/config/nav2_params.yaml
 
 # Terminal 5: RViz2
-rviz2 -d vln_viz.rviz --ros-args -p use_sim_time:=true
+source install/setup.bash
+rviz2 -d $(ros2 pkg prefix vln_bringup)/share/vln_bringup/rviz/vln_viz.rviz --ros-args -p use_sim_time:=true
 
 # Terminal 6: C++17 3D Semantic Mapper
 source install/setup.bash
-ros2 run vln_semantic_mapper semantic_mapper_node --ros-args -p use_sim_time:=true
+ros2 run vln_semantic_mapper semantic_mapper_node \
+  --ros-args --params-file $(ros2 pkg prefix vln_bringup)/share/vln_bringup/config/vln_params.yaml
 
 # Terminal 7: Modular Python Neuro-Symbolic VLN Planner
 source install/setup.bash
-ros2 run vln_planner vln_planner_node --ros-args -p use_sim_time:=true
+ros2 run vln_planner vln_planner_node \
+  --ros-args --params-file $(ros2 pkg prefix vln_bringup)/share/vln_bringup/config/vln_params.yaml
 ```
 
 ### 5. Inspect Scene Graph & Call Mapper Services

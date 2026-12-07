@@ -1,0 +1,16 @@
+semantic_mapper:
+  ros__parameters:
+    use_sim_time: true
+    detect_url: "http://127.0.0.1:8001/detect"
+    classes: "sofa,couch,bed,dining table,table,chair,refrigerator,tv,bookshelf,cabinet,desk,door"
+    conf: 0.35
+    process_interval: 0.3 # C++ 性能足够强，可以从 0.5(2Hz) 轻松拉到 0.3(3.3Hz) 甚至 0.2(5Hz)！
+    merge_distance: 1.2
+
+vln_planner:
+  ros__parameters:
+    use_sim_time: true
+    vlm_url: "http://127.0.0.1:8080/v1/chat/completions"
+    vlm_model: "Qwen/Qwen2.5-VL-3B-Instruct-AWQ"
+    min_obs_count: 2
+    max_steps: 20

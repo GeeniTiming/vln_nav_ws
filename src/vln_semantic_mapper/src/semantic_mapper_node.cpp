@@ -410,7 +410,7 @@ void SemanticMapperNode::publish_outputs()
         auto cube = visualization_msgs::msg::Marker();
         cube.header.frame_id = "map";
         cube.header.stamp = stamp;
-        cube.ns = "semantic_objects";
+        cube.ns = "semantic_boxes";
         cube.id = obj.id;
         cube.type = visualization_msgs::msg::Marker::CUBE;
         cube.action = visualization_msgs::msg::Marker::ADD;

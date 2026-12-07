@@ -1,8 +1,8 @@
 # ROS2-SG-VLN: Zero-Shot Hierarchical Vision-Language Navigation on Consumer GPU
 
-A zero-shot, end-to-end **Vision-Language Navigation (VLN)** stack running in real time on a **single consumer RTX 3060 (12GB VRAM)**, built with **ROS 2 Humble**, **Nav2**, **vLLM (`Qwen2.5-VL-3B-Instruct-AWQ`)**, and a **TensorRT FP16 Hybrid Open-Vocabulary 3D Semantic Mapper (`YOLO-World`)**.
+A zero-shot, end-to-end **Vision-Language Navigation (VLN)** stack running in real time on a **single consumer RTX 3060 (12GB VRAM)**, built with a **hybrid C++17 / Python ROS 2 Humble multi-package architecture**, **Nav2**, **vLLM (`Qwen2.5-VL-3B-Instruct-AWQ`)**, and a **TensorRT FP16 Hybrid Open-Vocabulary 3D Semantic Mapper (`YOLO-World`)**.
 
-Designed for **Zero-Shot Unseen Environments** (building both geometric and 3D semantic maps from scratch during exploration) with clean ROS 2 hardware abstraction for seamless transfer from Gazebo simulation to real quadruped/humanoid robots (e.g., Unitree Go2 / G1, DeepRobotics M20).
+Designed for **Zero-Shot Unseen Environments** (building both geometric and 3D semantic maps from scratch during exploration) with strongly typed ROS 2 interfaces (`vln_interfaces`) and clean hardware abstraction for seamless transfer from Gazebo simulation to real quadruped/humanoid robots (e.g., Unitree Go2 / G1, DeepRobotics M20).
 
 ## Demo (Zero-Shot Unseen Multi-Room VLN, 3× Speed)
 https://github.com/user-attachments/assets/147363ea-4ed8-444f-8647-a9cdb3524fbe
@@ -17,32 +17,53 @@ flowchart LR
         NAV2["SLAM Toolbox + ROS 2 Nav2 (20Hz)"]
     end
 
-    subgraph Sys1["System 1: Fast 3D Perception (TensorRT FP16)"]
+    subgraph Sys1["System 1: C++17 rclcpp + TensorRT FP16"]
         YOLO["Hybrid YOLO-World Server (3.35ms TRT / PyTorch Fallback)"]
-        MAPPER["3D Semantic Mapper (Depth Projection + Wall-Raycast Filter)"]
+        MAPPER["C++17 vln_semantic_mapper (Keep-Alive CURL + nth_element + Wall-Raycast)"]
     end
 
-    subgraph Sys2["System 2: Slow Neuro-Symbolic Reasoning (vLLM AWQ)"]
+    subgraph Sys2["System 2: Python ROS 2 + vLLM AWQ"]
         VLLM["vLLM Qwen2.5-VL-3B-AWQ (Marlin + FA2 + XGrammar JSON Schema)"]
-        PLANNER["Neuro-Symbolic VLN Planner (Dynamic Vocab + NBV Frontiers + Active Look-Around)"]
+        PLANNER["vln_planner (VLMClient + FrontierExplorer + Active Look-Around)"]
     end
 
     RGBD --> MAPPER
     LIDAR --> NAV2
-    MAPPER <--> YOLO
-    MAPPER -->|"3D Relational Scene Graph"| PLANNER
+    MAPPER <-->|"HTTP Keep-Alive"| YOLO
+    MAPPER -->|"vln_interfaces/SemanticSceneGraph"| PLANNER
+    PLANNER -->|"/semantic_map/set_vocab (vln_interfaces/SetVocab)"| MAPPER
     NAV2 -->|"/map OccupancyGrid"| MAPPER
     NAV2 -->|"/map OccupancyGrid"| PLANNER
-    PLANNER <--> VLLM
+    PLANNER <-->|"OpenAI JSON Schema API"| VLLM
     PLANNER -->|"NavigateToPose / Active Rotate"| NAV2
 ```
 
+## Workspace Structure
+
+```text
+vln_nav_ws/
+├── src/
+│   ├── vln_interfaces/          # Strongly typed ROS 2 messages & services (.msg / .srv)
+│   ├── vln_semantic_mapper/     # High-frequency C++17 3D semantic mapper (rclcpp + TF2 + libcurl)
+│   └── vln_planner/             # Modular Python neuro-symbolic VLN planner
+│       └── vln_planner/
+│           ├── vlm_client.py        # Pure Python vLLM + XGrammar JSON Schema client
+│           ├── frontier_explorer.py # Pure geometric NBV frontier & neuro-symbolic scoring
+│           └── planner_node.py      # ROS 2 orchestrator (Nav2 Action + SetVocab client)
+├── ai_services/                 # Isolated Conda (vln_ai) perception server & TRT benchmark
+├── worlds/                      # aws-robomaker-small-house-world Git Submodule (with COLCON_IGNORE)
+├── models/                      # Custom TurtleBot3 Waffle RGB-D Gazebo/URDF description
+├── launch_small_house_rgbd.py   # Gazebo simulation + robot launch
+├── nav2_params.yaml             # Tuned Nav2 + SLAM parameters
+└── vln_viz.rviz                 # RViz2 visualization preset
+```
+
 ## Key Features
-- **Decoupled ROS 2 + AI Microservice Architecture**: Completely isolates ROS 2 Humble (system Python 3.10 / C++) from PyTorch/vLLM/TensorRT via HTTP/OpenAI APIs.
+- **Hybrid C++17 / Python Multi-Package ROS 2 Design**: Offloads the high-frequency RGB-D synchronization, `tf2` pose locking, median depth extraction, `/map` raycasting, and 3D scene graph fusion into **C++17 (`vln_semantic_mapper`)**, while keeping the low-frequency VLM reasoning and Nav2 state machine cleanly modularized in **Python (`vln_planner`)**.
+- **Strongly Typed ROS 2 Interfaces (`vln_interfaces`)**: Communicates 3D scene graphs via typed `SemanticObject.msg` / `SemanticSceneGraph.msg`, dynamically updates open-vocabulary detector classes via `SetVocab.srv` (`/semantic_map/set_vocab`), and resets the semantic map via standard `std_srvs/Trigger` (`/semantic_map/reset`).
+- **Decoupled ROS 2 + AI Microservice Architecture**: Completely isolates ROS 2 Humble (system C++17 / Python 3.10) from PyTorch/vLLM/TensorRT (`vln_ai` Conda env) via persistent HTTP Keep-Alive (`libcurl` / `requests.Session`) and OpenAI JSON Schema APIs.
 - **Hybrid TensorRT FP16 + Dynamic Open-Vocabulary Perception**: Runs static household vocabulary at **298.7 FPS (3.35 ms)** on TensorRT FP16 while transparently falling back to dynamic PyTorch `YOLO-World` for arbitrary out-of-vocabulary queries.
-- **Raycast-Consistent 3D Relational Scene Graph**: Synchronizes RGB-D + TF poses prior to inference, filters through-glass/through-wall projections via `/map` raycasting, and computes spatial neighbor relations (`near`).
-- **Neuro-Symbolic Planning & Strict Constrained Decoding**: Uses vLLM XGrammar `json_schema` to parse instructions into dynamic vocabularies, ranks candidates deterministically by spatial context, and explores unknown rooms via reachability-verified NBV frontier splitting.
-- **Active Look-Around & Blind Verification**: Mitigates 3B VLM confirmation bias via two-step blind captioning + neuro-symbolic count guards across `0° / +25° / -25°` viewpoints.
+- **Neuro-Symbolic Planning, Strict Constrained Decoding & Blind Verification**: Uses vLLM XGrammar `json_schema` to parse instructions into dynamic vocabularies, filters through-wall projections via `/map` raycasting, explores unknown rooms via reachability-verified NBV frontier splitting, and mitigates 3B VLM confirmation bias via `0° / +25° / -25°` active look-around + two-step blind verification.
 
 ## Benchmarks (Single RTX 3060 12GB)
 
@@ -53,14 +74,18 @@ flowchart LR
 | PyTorch | FP16 | 10.00 | 15.07 | 100.0 | 1.51× |
 | **TensorRT** | **FP16** | **3.35** | **5.36** | **298.7** | **4.50×** |
 
-### 2. End-to-End VLM & VRAM Budget (Concurrent Sim + Perception + vLLM)
+### 2. C++17 `vln_semantic_mapper` Runtime Latency (End-to-End 640×480 RGB-D)
+- **HTTP + TensorRT Round-Trip** (`libcurl` Keep-Alive + JPEG + TRT FP16 inference): **~6.2–11.4 ms**
+- **Pure C++17 3D Post-Processing** (`std::nth_element` median depth + pinhole unprojection + `tf2::doTransform` + `/map` wall-raycast + scene graph fusion): **~0.13–0.65 ms**
+
+### 3. End-to-End VLM & VRAM Budget (Concurrent Sim + Perception + vLLM)
 - **VLM Engine**: `vLLM 0.24.0` serving `Qwen2.5-VL-3B-Instruct-AWQ` (AutoAWQ Marlin Kernel + FlashAttention-2 + Prefix Caching)
 - **VLM Latency**: ~0.4–0.6 s (Instruction Parsing) / ~1.0–1.6 s (Visual Verification & Frontier Selection)
 - **Total VRAM Footprint**: ~9.5–10.5 GiB / 12 GiB (Gazebo RGB-D + RViz2 + TensorRT YOLO-World + vLLM AWQ running concurrently)
 
 ## Prerequisites & Environment Setup
 
-> **Architecture Note**: To completely avoid dependency conflicts between ROS 2 Humble (system Python 3.10 / `cv_bridge`) and PyTorch/vLLM/TensorRT, this project strictly separates the **ROS 2 System Environment** and the **AI Microservices Conda Environment (`vln_ai`)**.
+> **Architecture Note**: To completely avoid dependency conflicts between ROS 2 Humble (system C++17 / Python 3.10 / `cv_bridge`) and PyTorch/vLLM/TensorRT, this project strictly separates the **ROS 2 System Environment** and the **AI Microservices Conda Environment (`vln_ai`)**.
 
 ### Tested Environment
 - **OS**: Ubuntu 22.04 LTS
@@ -68,10 +93,14 @@ flowchart LR
 - **GPU**: NVIDIA RTX 3060 (12 GB VRAM), CUDA 12.9
 - **Inference Stack**: `torch==2.11.0+cu129`, `vllm==0.24.0`, `ultralytics`, `tensorrt`
 
-### 1. ROS 2 Humble System Dependencies (System Terminal — No Conda)
+### 1. ROS 2 Humble & C++17 Build Dependencies (System Terminal — No Conda)
 ```bash
 sudo apt update
 sudo apt install -y \
+  python3-colcon-common-extensions \
+  libcurl4-openssl-dev \
+  nlohmann-json3-dev \
+  libopencv-dev \
   ros-humble-navigation2 \
   ros-humble-nav2-bringup \
   ros-humble-slam-toolbox \
@@ -121,7 +150,14 @@ git clone --recursive https://github.com/GeeniTiming/vln_nav_ws.git
 cd vln_nav_ws
 ```
 
-### 2. Launch AI Microservices (Independent Conda Env `vln_ai`)
+### 2. Build the ROS 2 Workspace (System Terminal, No Conda)
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --symlink-install --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+source install/setup.bash
+```
+
+### 3. Launch AI Microservices (Independent Conda Env `vln_ai`)
 ```bash
 # Terminal 1: vLLM (Port 8080)
 conda activate vln_ai
@@ -137,7 +173,7 @@ python3 benchmark_perception.py  # One-time TensorRT FP16 engine build
 uvicorn perception_server:app --host 127.0.0.1 --port 8001
 ```
 
-### 3. Launch ROS 2 Humble Simulation & VLN Stack (System Terminal, No Conda)
+### 4. Launch ROS 2 Humble Simulation & VLN Stack (System Terminal, No Conda)
 ```bash
 # Terminal 3: Gazebo Small House + Custom RGB-D Robot (0.75m height, 83deg FOV)
 ros2 launch launch_small_house_rgbd.py
@@ -149,12 +185,28 @@ ros2 launch nav2_bringup bringup_launch.py \
 # Terminal 5: RViz2
 rviz2 -d vln_viz.rviz --ros-args -p use_sim_time:=true
 
-# Terminal 6 & 7: 3D Semantic Mapper + Neuro-Symbolic VLN Planner
-python3 semantic_mapper_node.py --ros-args -p use_sim_time:=true
-python3 vln_planner_node.py --ros-args -p use_sim_time:=true
+# Terminal 6: C++17 3D Semantic Mapper
+source install/setup.bash
+ros2 run vln_semantic_mapper semantic_mapper_node --ros-args -p use_sim_time:=true
+
+# Terminal 7: Modular Python Neuro-Symbolic VLN Planner
+source install/setup.bash
+ros2 run vln_planner vln_planner_node --ros-args -p use_sim_time:=true
 ```
 
-### 4. Send Open-Vocabulary Natural Language Instructions
+### 5. Inspect Scene Graph & Call Mapper Services
+```bash
+# Inspect typed 3D scene graph messages
+ros2 topic echo /semantic_map/scene_graph --once
+
+# Dynamically switch open-vocabulary detection classes
+ros2 service call /semantic_map/set_vocab vln_interfaces/srv/SetVocab "{classes: ['sofa', 'chair', 'dining table']}"
+
+# Clear the 3D semantic map and RViz markers
+ros2 service call /semantic_map/reset std_srvs/srv/Trigger "{}"
+```
+
+### 6. Send Open-Vocabulary Natural Language Instructions
 ```bash
 ros2 topic pub --once /vln/instruction std_msgs/msg/String "{data: '向前探索，找到带四把椅子的长方形餐桌'}"
 ros2 topic pub --once /vln/instruction std_msgs/msg/String "{data: '去客厅白色沙发旁边'}"

@@ -11,9 +11,21 @@ ENGINE_PATH = BASE_DIR / "yolov8s-worldv2.engine"
 PT_PATH = BASE_DIR / "yolov8s-worldv2.pt"
 
 HOME_CLASSES = [
-    "dining table", "table", "chair", "sofa", "couch", "bed",
-    "refrigerator", "door", "cabinet", "desk", "tv", "coffee table",
-    "bookshelf", "trash can", "person",
+    "dining table",
+    "table",
+    "chair",
+    "sofa",
+    "couch",
+    "bed",
+    "refrigerator",
+    "door",
+    "cabinet",
+    "desk",
+    "tv",
+    "coffee table",
+    "bookshelf",
+    "trash can",
+    "person",
 ]
 HOME_SET = set(HOME_CLASSES)
 
@@ -32,6 +44,16 @@ def get_pt_model(classes_list):
         pt_model.set_classes(classes_list)
         pt_current_classes = list(classes_list)
     return pt_model
+
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "ok",
+        "trt_ready": trt_model is not None,
+        "engine_path": ENGINE_PATH.name,
+        "home_classes": HOME_CLASSES,
+    }
 
 
 @app.post("/detect")
@@ -53,7 +75,9 @@ async def detect(
 
     if use_trt:
         backend = "tensorrt_fp16"
-        res = trt_model.predict(img, imgsz=640, half=True, conf=conf, device=0, verbose=False)[0]
+        res = trt_model.predict(
+            img, imgsz=640, half=True, conf=conf, device=0, verbose=False
+        )[0]
         req_set = set(req_classes)
         for box in res.boxes:
             cls_id = int(box.cls[0].item())
@@ -63,23 +87,29 @@ async def detect(
             if label not in req_set:
                 continue
             x1, y1, x2, y2 = box.xyxy[0].tolist()
-            detections.append({
-                "label": label,
-                "score": round(float(box.conf[0].item()), 3),
-                "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
-            })
+            detections.append(
+                {
+                    "label": label,
+                    "score": round(float(box.conf[0].item()), 3),
+                    "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+                }
+            )
     else:
         backend = "pytorch_open_vocab"
         model = get_pt_model(req_classes)
-        res = model.predict(img, imgsz=640, half=True, conf=conf, device=0, verbose=False)[0]
+        res = model.predict(
+            img, imgsz=640, half=True, conf=conf, device=0, verbose=False
+        )[0]
         for box in res.boxes:
             cls_id = int(box.cls[0].item())
             x1, y1, x2, y2 = box.xyxy[0].tolist()
-            detections.append({
-                "label": pt_current_classes[cls_id],
-                "score": round(float(box.conf[0].item()), 3),
-                "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
-            })
+            detections.append(
+                {
+                    "label": pt_current_classes[cls_id],
+                    "score": round(float(box.conf[0].item()), 3),
+                    "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+                }
+            )
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {"backend": backend, "latency_ms": latency_ms, "detections": detections}

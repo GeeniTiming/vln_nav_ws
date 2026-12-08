@@ -19,6 +19,7 @@ rosidl_generate_interfaces(
   "msg/SemanticObject.msg"
   "msg/SemanticSceneGraph.msg"
   "srv/SetVocab.srv"
+  "action/NavigateToInstruction.action"
   DEPENDENCIES std_msgs geometry_msgs
 )
 

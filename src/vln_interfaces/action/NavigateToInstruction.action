@@ -1,0 +1,12 @@
+# Goal
+string instruction
+---
+# Result
+bool success
+string message
+int32 steps_taken
+---
+# Feedback
+int32 current_step
+string state
+string detail

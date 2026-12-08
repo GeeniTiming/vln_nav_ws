@@ -41,6 +41,7 @@ private:
     bool is_occluded_by_wall(double x0, double y0, double x1, double y1) const;
     void update_scene_graph(const std::string & label, const geometry_msgs::msg::Point & pt, double score);
     void publish_outputs();
+    bool check_perception_health();
     rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
     double fx_, fy_, cx_, cy_;
     bool has_camera_info_;
@@ -66,4 +67,10 @@ private:
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_srv_;
     rclcpp::Service<vln_interfaces::srv::SetVocab>::SharedPtr set_vocab_srv_;
+    std::string health_url_;
+    bool auto_classes_;
+    enum class HealthState { Unknown, Online, Offline};
+    HealthState health_state_;
+    rclcpp::TimerBase::SharedPtr health_timer_;
+    std::string rgb_topic_, depth_topic_, camera_info_topic_, map_topic_, map_frame_;
 };

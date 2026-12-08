@@ -9,17 +9,20 @@ from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped, Twist
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import OccupancyGrid
-from rclpy.action import ActionClient
+from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.callback_groups import ReentrantCallbackGroup
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker
 from vln_interfaces.msg import SemanticSceneGraph
 from vln_interfaces.srv import SetVocab
+from vln_interfaces.action import NavigateToInstruction
+
 
 from vln_planner.frontier_explorer import (
     extract_frontiers,
@@ -37,18 +40,31 @@ class VLNPlannerNode(Node):
         super().__init__("vln_planner")
 
         self.declare_parameter("vlm_url", "http://127.0.0.1:8080/v1/chat/completions")
-        self.declare_parameter("vlm_model", "Qwen/Qwen2.5-VL-3B-Instruct-AWQ")
+        self.declare_parameter("vlm_model", "auto")
+        self.declare_parameter("vlm_timeout", 30.0)
         self.declare_parameter("min_obs_count", 2)
         self.declare_parameter("max_steps", 20)
+        self.declare_parameter("rgb_topic", "/camera/image_raw")
+        self.declare_parameter("cmd_vel_topic", "/cmd_vel")
+        self.declare_parameter("map_topic", "/map")
+        self.declare_parameter("map_frame", "map")
+        self.declare_parameter("base_frame", "base_link")
 
         self.vlm_url = self.get_parameter("vlm_url").value
         self.vlm_model = self.get_parameter("vlm_model").value
+        self.vlm_timeout = float(self.get_parameter("vlm_timeout").value)
         self.min_obs_count = int(self.get_parameter("min_obs_count").value)
         self.max_steps = int(self.get_parameter("max_steps").value)
+        self.rgb_topic_ = self.get_parameter("rgb_topic").value
+        self.cmd_vel_topic_ = self.get_parameter("cmd_vel_topic").value
+        self.base_frame_ = self.get_parameter("base_frame").value
+        self.map_topic_ = self.get_parameter("map_topic").value
+        self.map_frame_ = self.get_parameter("map_frame").value
 
         self.vlm = VLMClient(
             vlm_url=self.vlm_url,
             vlm_model=self.vlm_model,
+            vlm_timeout=self.vlm_timeout,
             logger=self.get_logger(),
         )
 
@@ -63,20 +79,37 @@ class VLNPlannerNode(Node):
         self.latest_map = None
         self.latest_bgr = None
         self.task_running = False
+        self.task_lock = threading.Lock()
+        self.cancel_event = threading.Event()
+        self.action_cb_group = ReentrantCallbackGroup()
+        self.vln_action_server = ActionServer(
+            self,
+            NavigateToInstruction,
+            "/vln/navigate",
+            execute_callback=self.execute_nav_cb,
+            goal_callback=self.goal_cb,
+            cancel_callback=self.cancel_cb,
+            callback_group=self.action_cb_group,
+        )
 
+        graph_qos = QoSProfile(
+            depth=1,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
         self.create_subscription(
-            SemanticSceneGraph, "/semantic_map/scene_graph", self.graph_cb, 10
+            SemanticSceneGraph, "/semantic_map/scene_graph", self.graph_cb, graph_qos
         )
         map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.create_subscription(OccupancyGrid, "/map", self.map_cb, map_qos)
-        self.create_subscription(Image, "/camera/image_raw", self.rgb_cb, 10)
+        self.create_subscription(OccupancyGrid, self.map_topic_, self.map_cb, map_qos)
+        self.create_subscription(Image, self.rgb_topic_, self.rgb_cb, 10)
         self.create_subscription(String, "/vln/instruction", self.instruction_cb, 10)
 
         self.goal_marker_pub = self.create_publisher(Marker, "/vln/goal_marker", 10)
-        self.cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel", 10)
+        self.cmd_vel_pub = self.create_publisher(Twist, self.cmd_vel_topic_, 10)
 
         self.get_logger().info(
-            f"VLNPlanner ready (model={self.vlm_model}, typed SemanticSceneGraph + SetVocab)."
+            f"VLNPlanner ready (model={self.vlm.vlm_model or 'auto(pending)'}, typed SemanticSceneGraph + SetVocab)."
         )
 
     def graph_cb(self, msg: SemanticSceneGraph):
@@ -111,15 +144,63 @@ class VLNPlannerNode(Node):
         instruction = msg.data.strip()
         if not instruction:
             return
-        if self.task_running:
-            self.get_logger().warn(
-                "A VLN task is already running, ignoring new instruction."
-            )
-            return
-        self.task_running = True
+        with self.task_lock:
+            if self.task_running:
+                self.get_logger().warn(
+                    "A VLN task is already running, ignoring new instruction."
+                )
+                return
+            self.task_running = True
+            self.cancel_event.clear()
         threading.Thread(
             target=self.run_vln_loop, args=(instruction,), daemon=True
         ).start()
+
+    def _publish_feedback(self, goal_handle, step: int, state: str, detail: str):
+        if goal_handle is None:
+            return
+        fb = NavigateToInstruction.Feedback()
+        fb.current_step = int(step)
+        fb.state = state
+        fb.detail = detail
+        goal_handle.publish_feedback(fb)
+
+    def goal_cb(self, goal_request):
+        instruction = goal_request.instruction.strip()
+        if not instruction:
+            self.get_logger().warn("Rejected empty VLN goal.")
+            return GoalResponse.REJECT
+        with self.task_lock:
+            if self.task_running:
+                self.get_logger().warn(
+                    "A VLN task is already running, rejecting new goal."
+                )
+                return GoalResponse.REJECT
+            self.task_running = True
+            self.cancel_event.clear()
+        return GoalResponse.ACCEPT
+
+    def cancel_cb(self, goal_handle):
+        self.get_logger().warn(
+            "Received cancel request for VLN task -> stopping robot..."
+        )
+        self.cancel_event.set()
+        return CancelResponse.ACCEPT
+
+    def execute_nav_cb(self, goal_handle):
+        instruction = goal_handle.request.instruction.strip()
+        success, msg, steps = self.run_vln_loop(instruction, goal_handle=goal_handle)
+        result = NavigateToInstruction.Result()
+        result.success = bool(success)
+        result.message = msg
+        result.steps_taken = int(steps)
+        if goal_handle.is_cancel_requested:
+            goal_handle.canceled()
+        elif success:
+            goal_handle.succeed()
+        else:
+            goal_handle.abort()
+        return result
 
     def update_mapper_vocab(self, vocab: list) -> bool:
         """通过 /semantic_map/set_vocab 标准服务动态更新 C++ 建图节点词表。"""
@@ -162,7 +243,10 @@ class VLNPlannerNode(Node):
     def get_robot_pose(self):
         try:
             tf = self.tf_buffer.lookup_transform(
-                "map", "base_link", rclpy.time.Time(), timeout=Duration(seconds=0.5)
+                self.map_frame_,
+                self.base_frame_,
+                rclpy.time.Time(),
+                timeout=Duration(seconds=0.5),
             )
             x = tf.transform.translation.x
             y = tf.transform.translation.y
@@ -181,7 +265,7 @@ class VLNPlannerNode(Node):
         cmd = Twist()
         cmd.angular.z = angular_speed if angle_rad >= 0 else -angular_speed
         t_end = time.time() + duration
-        while time.time() < t_end:
+        while time.time() < t_end and not self.cancel_event.is_set():
             self.cmd_vel_pub.publish(cmd)
             time.sleep(0.05)
         stop = Twist()
@@ -197,6 +281,8 @@ class VLNPlannerNode(Node):
             ("right -25°", math.radians(-50.0)),
         ]
         for view_name, delta_rad in angles:
+            if self.cancel_event.is_set():
+                return False
             if abs(delta_rad) > 1e-3:
                 self.get_logger().info(
                     f"Active Look-Around: rotating to {view_name}..."
@@ -207,12 +293,13 @@ class VLNPlannerNode(Node):
                 img = None if self.latest_bgr is None else self.latest_bgr.copy()
             if img is not None and self.vlm.verify_arrival(instruction, img, task_spec):
                 return True
-        self.rotate_in_place(math.radians(25.0))
+        if not self.cancel_event.is_set():
+            self.rotate_in_place(math.radians(25.0))
         return False
 
     def publish_goal_marker(self, x, y, yaw, is_object=True):
         m = Marker()
-        m.header.frame_id = "map"
+        m.header.frame_id = self.map_frame_
         m.header.stamp = self.get_clock().now().to_msg()
         m.ns = "vln_goal"
         m.id = 0
@@ -233,6 +320,8 @@ class VLNPlannerNode(Node):
         self.goal_marker_pub.publish(m)
 
     def navigate_to_pose(self, x, y, yaw, timeout_sec=60.0) -> bool:
+        if self.cancel_event.is_set():
+            return False
         if not self.nav_client.wait_for_server(timeout_sec=5.0):
             self.get_logger().error(
                 "Nav2 action server /navigate_to_pose not available!"
@@ -241,7 +330,7 @@ class VLNPlannerNode(Node):
 
         goal = NavigateToPose.Goal()
         goal.pose = PoseStamped()
-        goal.pose.header.frame_id = "map"
+        goal.pose.header.frame_id = self.map_frame_
         goal.pose.header.stamp = self.get_clock().now().to_msg()
         goal.pose.pose.position.x = float(x)
         goal.pose.pose.position.y = float(y)
@@ -270,14 +359,22 @@ class VLNPlannerNode(Node):
             return False
 
         state["handle"].get_result_async().add_done_callback(result_cb)
-        if not result_evt.wait(timeout=timeout_sec):
-            self.get_logger().warn("Nav2 goal timed out, canceling...")
-            state["handle"].cancel_goal_async()
-            return False
+        deadline = time.time() + timeout_sec
+        while not result_evt.wait(timeout=0.1):
+            if self.cancel_event.is_set():
+                self.get_logger().warn(
+                    "VLN task canceled -> canceling active Nav2 goal..."
+                )
+                state["handle"].cancel_goal_async()
+                return False
+            if time.time() >= deadline:
+                self.get_logger().warn("Nav2 goal timed out, canceling...")
+                state["handle"].cancel_goal_async()
+                return False
 
         return state["status"] == GoalStatus.STATUS_SUCCEEDED
 
-    def run_vln_loop(self, instruction: str):
+    def run_vln_loop(self, instruction: str, goal_handle=None):
         self.get_logger().info(f'=== Start VLN Task: "{instruction}" ===')
         visited_frontiers = []
         recent_frontiers = []
@@ -285,19 +382,28 @@ class VLNPlannerNode(Node):
         unmapped_attempts = {}
         try:
             # Step 0：解析指令并调用 C++ /semantic_map/set_vocab 服务更新词表
+            steps_taken = 0
             try:
+                self._publish_feedback(
+                    goal_handle, 0, "PARSING", f'Parsing "{instruction}"'
+                )
                 task_spec, vocab = self.vlm.parse_instruction(instruction)
+                if self.cancel_event.is_set():
+                    return False, "Task canceled by user.", steps_taken
             except Exception as e:
                 self.get_logger().error(f"Failed to parse instruction: {e}")
-                return
+                return False, f"Failed to parse instruction: {e}", steps_taken
 
             self.update_mapper_vocab(vocab)
             time.sleep(0.8)
 
             for step in range(1, self.max_steps + 1):
+                if self.cancel_event.is_set():
+                    return False, "Task canceled by user.", steps_taken
+                steps_taken = step
                 pose = self.get_robot_pose()
                 if pose is None:
-                    break
+                    return False, "Failed to get robot pose from TF.", steps_taken
                 rx, ry, ryaw = pose
 
                 with self.lock:
@@ -374,11 +480,19 @@ class VLNPlannerNode(Node):
                         )
                         if ray_pose is not None:
                             gx, gy, gyaw = ray_pose
+                            self._publish_feedback(
+                                goal_handle,
+                                step,
+                                "VISUAL_GUIDE",
+                                f"Advancing along visual ray ({pos_key}) -> ({gx:.2f}, {gy:.2f})",
+                            )
                             self.get_logger().info(
                                 f"Visual Target Spotted ({pos_key})! Advancing along visual ray -> ({gx:.2f}, {gy:.2f})"
                             )
                             self.publish_goal_marker(gx, gy, gyaw, is_object=True)
                             self.navigate_to_pose(gx, gy, gyaw, timeout_sec=45.0)
+                            if self.cancel_event.is_set():
+                                return False, "Task canceled by user.", steps_taken
                             time.sleep(0.6)
                             continue
 
@@ -394,24 +508,44 @@ class VLNPlannerNode(Node):
                         standoff_err = float("inf")
 
                     if safe_pose is not None and standoff_err <= 2.6:
+                        self._publish_feedback(
+                            goal_handle,
+                            step,
+                            "APPROACHING",
+                            f"Approaching {target['label']}_{target['id']} -> ({gx:.2f}, {gy:.2f})",
+                        )
                         self.get_logger().info(
                             f"Approaching top candidate {target['label']}_{target['id']} "
                             f"(score={score:.1f}, ctx={ctx_hits}) -> Standoff ({gx:.2f}, {gy:.2f}, err={standoff_err:.2f}m)"
                         )
                         self.publish_goal_marker(gx, gy, gyaw, is_object=True)
                         ok = self.navigate_to_pose(gx, gy, gyaw, timeout_sec=60.0)
+                        if self.cancel_event.is_set():
+                            return False, "Task canceled by user.", steps_taken
                         if ok:
                             cur = self.get_robot_pose()
                             final_dist = (
                                 math.hypot(cur[0] - tx, cur[1] - ty) if cur else 99.0
                             )
                             if final_dist <= 2.6:
+                                self._publish_feedback(
+                                    goal_handle,
+                                    step,
+                                    "VERIFYING",
+                                    f"Active look-around verification at {target['label']}_{target['id']}",
+                                )
                                 if self.active_verify_arrival(instruction, task_spec):
                                     self.get_logger().info(
-                                        f'=== VLN Task SUCCEEDED & VERIFIED! Arrived at '
+                                        f"=== VLN Task SUCCEEDED & VERIFIED! Arrived at "
                                         f'{target["label"]}_{target["id"]} (dist={final_dist:.2f}m) ==='
                                     )
-                                    return
+                                    return (
+                                        True,
+                                        f"Arrived at {target['label']}_{target['id']}",
+                                        steps_taken,
+                                    )
+                                if self.cancel_event.is_set():
+                                    return False, "Task canceled by user.", steps_taken
                                 with self.lock:
                                     snapshot = list(self.objects)
                                 self.get_logger().warn(
@@ -452,7 +586,15 @@ class VLNPlannerNode(Node):
                             f'exploring closest frontier F{f_target["frontier_id"]} ({fx:.2f}, {fy:.2f})...'
                         )
                         self.publish_goal_marker(fx, fy, fyaw, is_object=False)
+                        self._publish_feedback(
+                            goal_handle,
+                            step,
+                            "EXPLORING",
+                            f"Exploring frontier F{f_target['frontier_id']} -> ({fx:.2f}, {fy:.2f})",
+                        )
                         ok = self.navigate_to_pose(fx, fy, fyaw, timeout_sec=60.0)
+                        if self.cancel_event.is_set():
+                            return False, "Task canceled by user.", steps_taken
                         if ok:
                             recent_frontiers.append((fx, fy))
                         else:
@@ -466,7 +608,7 @@ class VLNPlannerNode(Node):
                 # Step 3：暂无候选 -> 用 VLM 或 NBV 选择最佳探索前沿点
                 if not frontiers:
                     self.get_logger().warn("No unexplored frontiers left. Task ended.")
-                    return
+                    return False, "No unexplored frontiers left.", steps_taken
                 try:
                     big_semantic = [
                         f
@@ -493,7 +635,15 @@ class VLNPlannerNode(Node):
                     f"at ({fx:.2f}, {fy:.2f})..."
                 )
                 self.publish_goal_marker(fx, fy, fyaw, is_object=False)
+                self._publish_feedback(
+                    goal_handle,
+                    step,
+                    "EXPLORING",
+                    f"Exploring frontier F{f_target['frontier_id']} -> ({fx:.2f}, {fy:.2f})",
+                )
                 ok = self.navigate_to_pose(fx, fy, fyaw, timeout_sec=60.0)
+                if self.cancel_event.is_set():
+                    return False, "Task canceled by user.", steps_taken
                 if ok:
                     recent_frontiers.append((fx, fy))
                 else:
@@ -501,8 +651,14 @@ class VLNPlannerNode(Node):
                 time.sleep(0.8)
 
             self.get_logger().warn("Reached max_steps without completing task.")
+            return (
+                False,
+                f"Reached max_steps ({self.max_steps}) without completing task.",
+                steps_taken,
+            )
         finally:
-            self.task_running = False
+            with self.task_lock:
+                self.task_running = False
 
 
 def main():

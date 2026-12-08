@@ -61,12 +61,49 @@ VISUAL_GUIDE_SCHEMA = {
 class VLMClient:
     """纯 Python VLM 推理与指令解析客户端（不继承 ROS Node，零 DDS 耦合）。"""
 
-    def __init__(self, vlm_url: str, vlm_model: str, logger=None):
+    def __init__(
+        self, vlm_url: str, vlm_model: str, vlm_timeout: float = 30.0, logger=None
+    ):
         self.vlm_url = vlm_url
-        self.vlm_model = vlm_model
+        self.auto_model = (not vlm_model) or (vlm_model.strip().lower() == "auto")
+        self.vlm_model = "" if self.auto_model else vlm_model.strip()
+        base_v1 = vlm_url.split("/v1/")[0] if "/v1/" in vlm_url else vlm_url.rstrip("/")
+        self.models_url = f"{base_v1}/v1/models"
+        self.vlm_timeout = vlm_timeout
         self.logger = logger
         self.session = requests.Session()
-        self._info(f"VLMClient ready (model={self.vlm_model}, url={self.vlm_url})")
+        if self.auto_model:
+            self.resolve_model(raise_on_fail=False)
+        self._info(
+            f"VLMClient ready (model={self.vlm_model or 'auto(pending)'}, url={self.vlm_url})"
+        )
+
+    def resolve_model(self, raise_on_fail: bool = True):
+        if self.vlm_model:
+            return self.vlm_model
+        try:
+            resp = self.session.get(self.models_url, timeout=3.0)
+            if not resp.ok:
+                if raise_on_fail:
+                    resp.raise_for_status()
+                self._warn(f"vLLM Models HTTP {resp.status_code}: {resp.text}")
+                return None
+            models = resp.json().get("data", [])
+            if not models:
+                if raise_on_fail:
+                    raise ValueError("No models available")
+                self._warn("No models available")
+                return None
+            self.vlm_model = models[0]["id"]
+            self._info(f"Resolved VLM model: {self.vlm_model}")
+            return self.vlm_model
+        except Exception as e:
+            if not raise_on_fail:
+                self._warn(f"Error resolving VLM model: {e}")
+            else:
+                self._error(f"Error resolving VLM model: {e}")
+                raise
+            return None
 
     def _info(self, msg: str):
         if self.logger is not None:
@@ -91,7 +128,9 @@ class VLMClient:
         if bgr_img is None:
             return None
         resized = cv2.resize(bgr_img, size)
-        ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        ok, buf = cv2.imencode(
+            ".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), quality]
+        )
         if not ok:
             return None
         return base64.b64encode(buf.tobytes()).decode("utf-8")
@@ -104,7 +143,7 @@ class VLMClient:
         resp = self.session.post(
             self.vlm_url,
             json={
-                "model": self.vlm_model,
+                "model": self.resolve_model(),
                 "messages": messages,
                 "temperature": 0.0,
                 "max_tokens": max_tokens,
@@ -117,11 +156,35 @@ class VLMClient:
                     },
                 },
             },
-            timeout=30.0,
+            timeout=self.vlm_timeout,
         )
         if not resp.ok:
-            self._error(f"vLLM HTTP {resp.status_code}: {resp.text}")
-            resp.raise_for_status()
+            if resp.status_code == 404 and self.auto_model:
+                self._warn(
+                    "vLLM returned 404 (model switched?), re-detecting /v1/models..."
+                )
+                self.vlm_model = ""
+                resp = self.session.post(
+                    self.vlm_url,
+                    json={
+                        "model": self.resolve_model(),
+                        "messages": messages,
+                        "temperature": 0.0,
+                        "max_tokens": max_tokens,
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": schema_name,
+                                "strict": True,
+                                "schema": schema,
+                            },
+                        },
+                    },
+                    timeout=self.vlm_timeout,
+                )
+            if not resp.ok:
+                self._error(f"vLLM HTTP {resp.status_code}: {resp.text}")
+                resp.raise_for_status()
         raw = resp.json()["choices"][0]["message"]["content"].strip()
         latency_ms = (time.time() - t0) * 1000.0
         return json.loads(raw), latency_ms
@@ -244,7 +307,7 @@ class VLMClient:
         cap_resp = self.session.post(
             self.vlm_url,
             json={
-                "model": self.vlm_model,
+                "model": self.resolve_model(),
                 "messages": [
                     {
                         "role": "user",
@@ -270,11 +333,50 @@ class VLMClient:
                 "temperature": 0.0,
                 "max_tokens": 80,
             },
-            timeout=30.0,
+            timeout=self.vlm_timeout,
         )
         if not cap_resp.ok:
-            self._warn(f"Blind caption HTTP {cap_resp.status_code}: {cap_resp.text}")
-            return False
+            if cap_resp.status_code == 404 and self.auto_model:
+                self._warn(
+                    "vLLM returned 404 (model switched?), re-detecting /v1/models..."
+                )
+                self.vlm_model = ""
+                cap_resp = self.session.post(
+                    self.vlm_url,
+                    json={
+                        "model": self.resolve_model(),
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": (
+                                            "Describe strictly and factually what furniture or objects are "
+                                            "clearly visible in the center of this room photo "
+                                            "(include object type, color, shape, and exact count of chairs if any). "
+                                            "Answer in ONE short sentence."
+                                        ),
+                                    },
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {
+                                            "url": f"data:image/jpeg;base64,{img_b64}"
+                                        },
+                                    },
+                                ],
+                            }
+                        ],
+                        "temperature": 0.0,
+                        "max_tokens": 80,
+                    },
+                    timeout=self.vlm_timeout,
+                )
+            if not cap_resp.ok:
+                self._warn(
+                    f"Blind caption HTTP {cap_resp.status_code}: {cap_resp.text}"
+                )
+                return False
         blind_caption = cap_resp.json()["choices"][0]["message"]["content"].strip()
 
         # Step 2：通用严格 Schema 裁判

@@ -29,12 +29,12 @@ flowchart LR
 
     RGBD --> MAPPER
     LIDAR --> NAV2
-    MAPPER <-->|"HTTP Keep-Alive"| YOLO
-    MAPPER -->|"vln_interfaces/SemanticSceneGraph"| PLANNER
+    MAPPER <-->|"HTTP Keep-Alive (/detect, /health)"| YOLO
+    MAPPER -->|"vln_interfaces/SemanticSceneGraph (TransientLocal)"| PLANNER
     PLANNER -->|"/semantic_map/set_vocab (vln_interfaces/SetVocab)"| MAPPER
     NAV2 -->|"/map OccupancyGrid"| MAPPER
     NAV2 -->|"/map OccupancyGrid"| PLANNER
-    PLANNER <-->|"OpenAI JSON Schema API"| VLLM
+    PLANNER <-->|"OpenAI API (/v1/models, JSON Schema)"| VLLM
     PLANNER -->|"NavigateToPose / Active Rotate"| NAV2
 ```
 
@@ -43,20 +43,20 @@ flowchart LR
 ```text
 vln_nav_ws/
 ├── src/
-│   ├── vln_interfaces/          # Strongly typed ROS 2 messages & services (.msg / .srv)
+│   ├── vln_interfaces/          # Strongly typed ROS 2 messages, services & actions (.msg / .srv / .action)
 │   ├── vln_semantic_mapper/     # High-frequency C++17 3D semantic mapper (rclcpp + TF2 + libcurl)
 │   ├── vln_planner/             # Modular Python neuro-symbolic VLN planner
 │   │   └── vln_planner/
 │   │       ├── vlm_client.py        # Pure Python vLLM + XGrammar JSON Schema client
 │   │       ├── frontier_explorer.py # Pure geometric NBV frontier & neuro-symbolic scoring
-│   │       └── planner_node.py      # ROS 2 orchestrator (Nav2 Action + SetVocab client)
+│   │       └── planner_node.py      # ROS 2 orchestrator (NavigateToInstruction ActionServer + Nav2 + SetVocab)
 │   └── vln_bringup/             # Unified ROS 2 bringup, configs, models & RViz presets
 │       ├── launch/
 │       │   ├── sim_world.launch.py  # Gazebo Small House + RGB-D robot spawn
 │       │   └── vln_system.launch.py # One-command staggered launch for full stack
 │       ├── config/
 │       │   ├── nav2_params.yaml     # Tuned Nav2 + SLAM parameters
-│       │   └── vln_params.yaml      # Externalized mapper & planner parameters
+│       │   └── vln_params.yaml      # Externalized mapper/planner, auto-discovery & Sim-to-Real topic/TF params
 │       ├── models/                  # Custom TurtleBot3 Waffle RGB-D Gazebo/URDF description
 │       └── rviz/vln_viz.rviz        # RViz2 visualization preset
 ├── ai_services/                 # Isolated Conda (vln_ai) perception server & TRT benchmark
@@ -65,8 +65,8 @@ vln_nav_ws/
 
 ## Key Features
 - **Hybrid C++17 / Python Multi-Package ROS 2 Design**: Offloads the high-frequency RGB-D synchronization, `tf2` pose locking, median depth extraction, `/map` raycasting, and 3D scene graph fusion into **C++17 (`vln_semantic_mapper`)**, while keeping the low-frequency VLM reasoning and Nav2 state machine cleanly modularized in **Python (`vln_planner`)**.
-- **Strongly Typed ROS 2 Interfaces (`vln_interfaces`)**: Communicates 3D scene graphs via typed `SemanticObject.msg` / `SemanticSceneGraph.msg`, dynamically updates open-vocabulary detector classes via `SetVocab.srv` (`/semantic_map/set_vocab`), and resets the semantic map via standard `std_srvs/Trigger` (`/semantic_map/reset`).
-- **Decoupled ROS 2 + AI Microservice Architecture**: Completely isolates ROS 2 Humble (system C++17 / Python 3.10) from PyTorch/vLLM/TensorRT (`vln_ai` Conda env) via persistent HTTP Keep-Alive (`libcurl` / `requests.Session`) and OpenAI JSON Schema APIs.
+- **Strongly Typed ROS 2 Interfaces & Action Control (`vln_interfaces`)**: Communicates 3D scene graphs over `TransientLocal + Reliable` QoS (`SemanticObject.msg` / `SemanticSceneGraph.msg`, preserving map state across planner restarts), exposes `NavigateToInstruction.action` (`/vln/navigate`) with live step `Feedback`, `Result`, and `ReentrantCallbackGroup` + three-point emergency-stop `Cancel` (canceling active Nav2 goals and halting `/cmd_vel` rotation), dynamically updates open-vocabulary classes via `SetVocab.srv` (`/semantic_map/set_vocab`), and resets the map via `std_srvs/Trigger` (`/semantic_map/reset`).
+- **Decoupled, Self-Healing Microservice Architecture & Sim-to-Real Portability**: Completely isolates ROS 2 Humble (system C++17 / Python 3.10) from PyTorch/vLLM/TensorRT (`vln_ai` Conda env) via persistent HTTP Keep-Alive (`libcurl` / `requests.Session`). Features `vlm_model: "auto"` lazy discovery (`GET /v1/models`) with `404` hot-switch recovery, `perception_server.py` `GET /health` + C++ 3s edge-triggered heartbeat watchdog + `classes: "auto"` single-source-of-truth vocabulary sync, and fully parameterized topics/TF frames (`rgb_topic`, `depth_topic`, `camera_info_topic`, `map_topic`, `cmd_vel_topic`, `map_frame`, `base_frame`) for zero-code real-robot transfer.
 - **Hybrid TensorRT FP16 + Dynamic Open-Vocabulary Perception**: Runs static household vocabulary at **298.7 FPS (3.35 ms)** on TensorRT FP16 while transparently falling back to dynamic PyTorch `YOLO-World` for arbitrary out-of-vocabulary queries.
 - **Neuro-Symbolic Planning, Strict Constrained Decoding & Blind Verification**: Uses vLLM XGrammar `json_schema` to parse instructions into dynamic vocabularies, filters through-wall projections via `/map` raycasting, explores unknown rooms via reachability-verified NBV frontier splitting, and mitigates 3B VLM confirmation bias via `0° / +25° / -25°` active look-around + two-step blind verification.
 
@@ -227,6 +227,17 @@ ros2 service call /semantic_map/reset std_srvs/srv/Trigger "{}"
 ```
 
 ### 6. Send Open-Vocabulary Natural Language Instructions
+
+#### Option 1 (Recommended): ROS 2 Action with Live Feedback & `Ctrl+C` Cancel
+```bash
+ros2 action send_goal /vln/navigate vln_interfaces/action/NavigateToInstruction \
+  "{instruction: '去客厅白色沙发旁边'}" --feedback
+
+ros2 action send_goal /vln/navigate vln_interfaces/action/NavigateToInstruction \
+  "{instruction: '向前探索，找到带四把椅子的长方形餐桌'}" --feedback
+```
+
+#### Option 2: Quick CLI / Backward-Compatible Topic
 ```bash
 ros2 topic pub --once /vln/instruction std_msgs/msg/String "{data: '向前探索，找到带四把椅子的长方形餐桌'}"
 ros2 topic pub --once /vln/instruction std_msgs/msg/String "{data: '去客厅白色沙发旁边'}"

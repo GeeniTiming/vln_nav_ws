@@ -10,15 +10,41 @@ namespace
     }
 } // namespace
 
-SemanticMapperNode::SemanticMapperNode() : Node("semantic_mapper"), fx_(0.0), fy_(0.0), cx_(0.0), cy_(0.0), has_camera_info_(false), busy_(false), curl_(nullptr), next_id_(0)
+SemanticMapperNode::SemanticMapperNode()
+    : Node("semantic_mapper"), fx_(0.0), fy_(0.0), cx_(0.0), cy_(0.0), has_camera_info_(false), busy_(false), curl_(nullptr), next_id_(0), auto_classes_(false), health_state_(HealthState::Unknown)
 {
     this->declare_parameter("detect_url", "http://127.0.0.1:8001/detect");
-    this->declare_parameter("classes", "sofa,couch,bed,dining table,table,chair,refrigerator,tv,bookshelf,cabinet,desk,door");
+    this->declare_parameter("classes", "auto");
     this->declare_parameter("conf", 0.35);
     this->declare_parameter("process_interval", 0.5);
     this->declare_parameter("merge_distance", 1.2);
+    this->declare_parameter("rgb_topic", "/camera/image_raw");
+    this->declare_parameter("depth_topic", "/camera/depth/image_raw");
+    this->declare_parameter("camera_info_topic", "/camera/camera_info");
+    this->declare_parameter("map_topic", "/map");
+    this->declare_parameter("map_frame", "map");
+    rgb_topic_ = this->get_parameter("rgb_topic").as_string();
+    depth_topic_ = this->get_parameter("depth_topic").as_string();
+    camera_info_topic_ = this->get_parameter("camera_info_topic").as_string();
+    map_topic_ = this->get_parameter("map_topic").as_string();
+    map_frame_ = this->get_parameter("map_frame").as_string();
     detect_url_ = this->get_parameter("detect_url").as_string();
     classes_ = this->get_parameter("classes").as_string();
+    health_url_ = detect_url_;
+    auto detect_pos = health_url_.rfind("/detect");
+    if (detect_pos != std::string::npos && detect_pos + 7 == health_url_.size())
+    {
+        health_url_.replace(detect_pos, 7, "/health");
+    }
+    else
+    {
+        health_url_ += "/health";
+    }
+    if (classes_.empty() || classes_ == "auto")
+    {
+        auto_classes_ = true;
+        classes_.clear();
+    }
     conf_ = this->get_parameter("conf").as_double();
     process_interval_ = this->get_parameter("process_interval").as_double();
     merge_distance_ = this->get_parameter("merge_distance").as_double();
@@ -26,49 +52,63 @@ SemanticMapperNode::SemanticMapperNode() : Node("semantic_mapper"), fx_(0.0), fy
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
     last_process_time_ = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
-        "/camera/camera_info", 10,
+        camera_info_topic_, 10,
         [this](const sensor_msgs::msg::CameraInfo::ConstSharedPtr &msg)
         {
             this->info_cb(msg);
         });
-    rgb_sub_.subscribe(this, "/camera/image_raw");
-    depth_sub_.subscribe(this, "/camera/depth/image_raw");
+    rgb_sub_.subscribe(this, rgb_topic_);
+    depth_sub_.subscribe(this, depth_topic_);
     sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(SyncPolicy(10), rgb_sub_, depth_sub_);
     sync_->setMaxIntervalDuration(rclcpp::Duration::from_seconds(0.1));
     sync_->registerCallback(std::bind(&SemanticMapperNode::rgbd_cb, this, std::placeholders::_1, std::placeholders::_2));
     curl_global_init(CURL_GLOBAL_DEFAULT);
     curl_ = curl_easy_init();
+    health_timer_ = this->create_wall_timer(
+        std::chrono::seconds(3),
+        [this]()
+        {
+            this->check_perception_health();
+        });
     rclcpp::QoS map_qos(1);
     map_qos.transient_local();
-    map_sub_ = this->create_subscription<nav_msgs::msg::OccupancyGrid>("/map", map_qos, [this](const nav_msgs::msg::OccupancyGrid::ConstSharedPtr &msg)
-                                                                       { latest_map_ = msg; });
-
-    graph_pub_ = this->create_publisher<vln_interfaces::msg::SemanticSceneGraph>("/semantic_map/scene_graph", 10);
+    map_sub_ = this->create_subscription<nav_msgs::msg::OccupancyGrid>(
+        map_topic_, map_qos,
+        [this](const nav_msgs::msg::OccupancyGrid::ConstSharedPtr &msg)
+        {
+            latest_map_ = msg;
+        });
+    rclcpp::QoS graph_qos(1);
+    graph_qos.transient_local().reliable();
+    graph_pub_ = this->create_publisher<vln_interfaces::msg::SemanticSceneGraph>("/semantic_map/scene_graph", graph_qos);
     marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/semantic_map/markers", 10);
-    set_vocab_srv_ = this->create_service<vln_interfaces::srv::SetVocab>("/semantic_map/set_vocab", [this](vln_interfaces::srv::SetVocab::Request::SharedPtr request, vln_interfaces::srv::SetVocab::Response::SharedPtr response)
-                                                                         {
-        std::string joined;
-        for (std::size_t i = 0; i < request->classes.size(); i++)
+    set_vocab_srv_ = this->create_service<vln_interfaces::srv::SetVocab>(
+        "/semantic_map/set_vocab",
+        [this](vln_interfaces::srv::SetVocab::Request::SharedPtr request, vln_interfaces::srv::SetVocab::Response::SharedPtr response)
         {
-            if (i > 0)
+            std::string joined;
+            for (std::size_t i = 0; i < request->classes.size(); i++)
             {
-                joined += ",";
+                if (i > 0)
+                {
+                    joined += ",";
+                }
+                joined += request->classes[i];
             }
-            joined += request->classes[i];
-        }
-        if (joined.empty())
-        {
-            response->success = false;
-            response->message = "Empty classes list";
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            classes_ = joined;
-        }
-        response->success = true;
-        response->message = "Updated vocab: " + joined;
-        RCLCPP_INFO(this->get_logger(), "%s", response->message.c_str()); });
+            if (joined.empty())
+            {
+                response->success = false;
+                response->message = "Empty classes list";
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                classes_ = joined;
+            }
+            response->success = true;
+            response->message = "Updated vocab: " + joined;
+            RCLCPP_INFO(this->get_logger(), "%s", response->message.c_str());
+        });
     reset_srv_ = this->create_service<std_srvs::srv::Trigger>("/semantic_map/reset", [this](std_srvs::srv::Trigger::Request::SharedPtr request, std_srvs::srv::Trigger::Response::SharedPtr response)
                                                               {
         {
@@ -83,7 +123,7 @@ SemanticMapperNode::SemanticMapperNode() : Node("semantic_mapper"), fx_(0.0), fy
         marker_pub_->publish(ma);
         vln_interfaces::msg::SemanticSceneGraph empty_graph;
         empty_graph.header.stamp = this->now();
-        empty_graph.header.frame_id = "map";
+        empty_graph.header.frame_id = map_frame_;
         graph_pub_->publish(empty_graph);
         response->success = true;
         response->message = "Semantic map reset";
@@ -93,6 +133,10 @@ SemanticMapperNode::SemanticMapperNode() : Node("semantic_mapper"), fx_(0.0), fy
 
 SemanticMapperNode::~SemanticMapperNode()
 {
+    if (health_timer_)
+    {
+        health_timer_->cancel();
+    }
     if (curl_)
     {
         curl_easy_cleanup(curl_);
@@ -130,17 +174,17 @@ void SemanticMapperNode::rgbd_cb(const sensor_msgs::msg::Image::ConstSharedPtr &
     const std::string cam_frame = rgb_msg->header.frame_id;
     try
     {
-        transform = tf_buffer_->lookupTransform("map", cam_frame, rgb_msg->header.stamp, tf2::durationFromSec(0.15));
+        transform = tf_buffer_->lookupTransform(map_frame_, cam_frame, rgb_msg->header.stamp, tf2::durationFromSec(0.15));
     }
     catch (const tf2::TransformException &)
     {
         try
         {
-            transform = tf_buffer_->lookupTransform("map", cam_frame, tf2::TimePointZero, tf2::durationFromSec(0.15));
+            transform = tf_buffer_->lookupTransform(map_frame_, cam_frame, tf2::TimePointZero, tf2::durationFromSec(0.15));
         }
         catch (const tf2::TransformException &e)
         {
-            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "TF lookup map<-%s failed: %s", cam_frame.c_str(), e.what());
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "TF lookup %s<-%s failed: %s", map_frame_.c_str(), cam_frame.c_str(), e.what());
             return;
         }
     }
@@ -194,15 +238,13 @@ void SemanticMapperNode::rgbd_cb(const sensor_msgs::msg::Image::ConstSharedPtr &
                 this->update_scene_graph(label, pt_map.point, score);
                 RCLCPP_INFO(this->get_logger(), "[%s] score=%.2f -> map(%.2f, %.2f, %.2f)", label.c_str(), score, pt_map.point.x, pt_map.point.y, pt_map.point.z);
             }
-            if (valid_count > 0 || !objects_.empty())
-            {
-                this->publish_outputs();
-            }
+            this->publish_outputs();
             auto t2 = std::chrono::steady_clock::now();
             double proj_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
             if (valid_count > 0)
             {
-                RCLCPP_INFO(this->get_logger(), "Detected %d objs | HTTP+TRT: %.1f ms | C++ 3D-proj: %.3f ms", valid_count, latency_ms, proj_ms);
+                std::string backend = detection_json.value("backend", "unknown");
+                RCLCPP_INFO(this->get_logger(), "Detected %d objs | HTTP(%s): %.1f ms | C++ 3D-proj: %.3f ms", valid_count, backend.c_str(), latency_ms, proj_ms);
             }
         }
     }
@@ -230,7 +272,7 @@ bool SemanticMapperNode::call_detect_api(const cv::Mat &bgr, nlohmann::json &out
     }
     part = curl_mime_addpart(mime);
     curl_mime_name(part, "classes");
-    curl_mime_data(part, classes_.c_str(), CURL_ZERO_TERMINATED);
+    curl_mime_data(part, classes_copy.c_str(), CURL_ZERO_TERMINATED);
     part = curl_mime_addpart(mime);
     curl_mime_name(part, "conf");
     curl_mime_data(part, std::to_string(conf_).c_str(), CURL_ZERO_TERMINATED);
@@ -401,14 +443,14 @@ void SemanticMapperNode::publish_outputs()
     vln_interfaces::msg::SemanticSceneGraph graph_msg;
     graph_msg.objects = objects_copy;
     graph_msg.header.stamp = this->now();
-    graph_msg.header.frame_id = "map";
+    graph_msg.header.frame_id = map_frame_;
     graph_pub_->publish(graph_msg);
     visualization_msgs::msg::MarkerArray ma;
     rclcpp::Time stamp = this->now();
     for (const auto &obj : objects_copy)
     {
         auto cube = visualization_msgs::msg::Marker();
-        cube.header.frame_id = "map";
+        cube.header.frame_id = map_frame_;
         cube.header.stamp = stamp;
         cube.ns = "semantic_boxes";
         cube.id = obj.id;
@@ -426,7 +468,7 @@ void SemanticMapperNode::publish_outputs()
         cube.color.a = 0.55f;
         ma.markers.push_back(cube);
         auto text = visualization_msgs::msg::Marker();
-        text.header.frame_id = "map";
+        text.header.frame_id = map_frame_;
         text.header.stamp = stamp;
         text.ns = "semantic_labels";
         text.id = obj.id + 10000;
@@ -443,4 +485,91 @@ void SemanticMapperNode::publish_outputs()
         ma.markers.push_back(text);
     }
     marker_pub_->publish(ma);
+}
+
+bool SemanticMapperNode::check_perception_health()
+{
+    CURL *hc = curl_easy_init();
+    if (!hc)
+    {
+        return false;
+    }
+    std::string response_str;
+    curl_easy_setopt(hc, CURLOPT_URL, health_url_.c_str());
+    curl_easy_setopt(hc, CURLOPT_WRITEFUNCTION, curl_write_cb);
+    curl_easy_setopt(hc, CURLOPT_WRITEDATA, &response_str);
+    curl_easy_setopt(hc, CURLOPT_TIMEOUT_MS, 500L);
+    CURLcode res = curl_easy_perform(hc);
+    long http_code = 0;
+    curl_easy_getinfo(hc, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_easy_cleanup(hc);
+    if (res != CURLE_OK || http_code != 200)
+    {
+        if (health_state_ != HealthState::Offline)
+        {
+            std::string reason = (health_state_ == HealthState::Online) ? "Perception service disconnected" : "Perception service unavailable";
+            RCLCPP_WARN(this->get_logger(), "%s: %s (HTTP %ld). Retrying /health every 3s...", reason.c_str(), curl_easy_strerror(res), http_code);
+            health_state_ = HealthState::Offline;
+        }
+        return false;
+    }
+    try
+    {
+        auto j = nlohmann::json::parse(response_str);
+        if (health_state_ == HealthState::Online)
+        {
+            return true;
+        }
+        bool trt_ready = j.value("trt_ready", false);
+        std::string engine = j.value("engine_path", "");
+        std::string tag = (health_state_ == HealthState::Offline) ? "recovered" : "healthy";
+        if (auto_classes_ && j.contains("home_classes") && j["home_classes"].is_array())
+        {
+            std::string joined;
+            int count = 0;
+            for (const auto &cls : j["home_classes"])
+            {
+                if (cls.is_string())
+                {
+                    std::string cls_str = cls.get<std::string>();
+                    if (!cls_str.empty())
+                    {
+                        if (joined.empty())
+                        {
+                            joined = cls_str;
+                        }
+                        else
+                        {
+                            joined += "," + cls_str;
+                        }
+                        count++;
+                    }
+                }
+            }
+            if (!joined.empty())
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                if (classes_.empty())
+                {
+                    classes_ = joined;
+                }
+            }
+            RCLCPP_INFO(this->get_logger(), "Perception service %s: TRT ready=%s, engine=%s, classes nums=%d", tag.c_str(), trt_ready ? "true" : "false", engine.c_str(), count);
+        }
+        else
+        {
+            RCLCPP_INFO(this->get_logger(), "Perception service %s: TRT ready=%s, engine=%s (custom classes)", tag.c_str(), trt_ready ? "true" : "false", engine.c_str());
+        }
+        health_state_ = HealthState::Online;
+        return true;
+    }
+    catch (const std::exception &e)
+    {
+        if (health_state_ != HealthState::Offline)
+        {
+            RCLCPP_WARN(this->get_logger(), "Failed to parse health response: %s", e.what());
+            health_state_ = HealthState::Offline;
+        }
+        return false;
+    }
 }
